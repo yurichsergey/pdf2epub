@@ -1,0 +1,12 @@
+# local environment and build output
+.venv/
+out/
+__pycache__/
+*.pyc
+.pytest_cache/
+*.egg-info/
+
+# source books are copyrighted: never commit them
+*.pdf
+*.epub
+/.idea/

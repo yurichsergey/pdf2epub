@@ -1,0 +1,65 @@
+# manning: Manning Publications technical books.
+#
+# Production chain seen in the sample: FrameMaker 17 -> Acrobat Distiller 23
+# -> iText. Tested on "Learn Concurrent Programming with Go" (James Cutajar).
+#
+# Font names and sizes were measured with:
+#   python -m pdf2epub inspect "<book>.pdf"
+# Add rules here when a new Manning title uses a font not listed.
+
+name: manning
+description: Manning Publications technical books (FrameMaker / Distiller / iText).
+extends: generic
+language: en
+
+fonts:
+  # Chapter opener titles (13 pt bold italic). Running heads are 9 pt and
+  # are removed by the header band rule, so this only matches titles.
+  - {match: '^NewBaskerville-BoldItalic$', min_size: 12, role: h1}
+  # Section headings "1.3 Increasing throughput" (12.5 pt, demi italic)
+  - {match: '^FranklinGothic-DemiItal$', min_size: 12, role: h2}
+  # Subsection headings "Goroutines at a glance" (10.5 pt)
+  - {match: '^FranklinGothic-Demi(Ital)?$', min_size: 10, max_size: 11.9, role: h3}
+  # Listings and inline code
+  - {match: 'Courier', role: code}
+  # Body text
+  - {match: '^NewBaskerville-(Roman|Italic|Bold)$', role: body}
+  - {match: '^AGaramondPro', role: body}
+  - {match: '^FranklinGothic-Book', role: body}
+  # Bullet glyphs (U+F0A1) are turned into list items by the structure stage
+  - {match: '^Wingdings2', role: body}
+  # Demi 9 pt is callout labels (NOTE, DEFINITION) and listing captions; both are handled by text rules
+  - {match: '^FranklinGothic-Demi$', max_size: 9.5, role: body}
+  # Running heads at 9 pt are removed by the header band; anything else in this face is body text
+  - {match: '^NewBaskerville-BoldItalic$', max_size: 11.9, role: body}
+  # Some front-matter names are set in Times
+  - {match: '^TimesNewRomanPSMT', role: body}
+  # Hand-drawn and diagram lettering inside figures: kept only inside figure regions
+  - {match: 'SFCartoonistHand|HumanistMann521|Univers|BodegaSans|Futura|Arial', role: figure_text}
+  # Tiny bullet glyphs (ZapfDingbats at about 3 pt) carry no text
+  - {match: 'ZapfDingbats', max_size: 4, role: ignore}
+
+captions:
+  figure: '^Figure\s+\d+\.\d+'
+  listing: '^Listing\s+\d+\.\d+'
+  table: '^Table\s+\d+\.\d+'
+
+running_head:
+  band_top: 40
+  band_bottom: 40
+  page_number: '^\s*\d{1,4}\s*$'
+
+images:
+  min_px: 20
+  dpi: 300
+
+# This book set has no real tables. Detection found diagrams and code as tables,
+# so it is off for this profile. Enable it for a book that has tables.
+tables:
+  strategy: null
+
+# Compound words that this book sets with a hyphen. When a line breaks at the
+# hyphen, the hyphen is kept. Add words here when the QA output shows them joined.
+hyphen_keep:
+  - high-throughput
+  - low-latency

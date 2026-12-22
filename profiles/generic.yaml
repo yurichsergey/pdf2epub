@@ -1,0 +1,47 @@
+# generic: no publisher assumptions.
+#
+# Roles come from font statistics: monospaced text is code, and text
+# larger than the body size is a heading. Caption, callout and running-head
+# rules use common wording. Use this profile for any book, or as the base
+# for a publisher profile (see manning.yaml).
+
+name: generic
+description: No publisher assumptions. Roles come from font statistics.
+language: en
+
+# Lines whose font matches no rule get a role from font statistics:
+#   auto = monospace -> code, larger than body -> heading, else body
+#   body = everything unmatched is body text
+fallback: auto
+
+fonts: []
+
+captions:
+  figure: '^(Figure|Fig\.)\s*\d+(\.\d+)*'
+  listing: '^(Listing|Code|Example)\s*\d+(\.\d+)*'
+  table: '^Table\s*\d+(\.\d+)*'
+  max_size_ratio: 0.95  # a caption is set smaller than the body text
+
+callout_labels: [NOTE, TIP, WARNING, IMPORTANT, DEFINITION]
+
+running_head:
+  band_top: 40          # points from the top edge
+  band_bottom: 40       # points from the bottom edge
+  patterns: []
+  page_number: '^\s*\d{1,4}\s*$'
+
+images:
+  min_px: 20            # smaller images are treated as masks or bullets
+  dpi: 300              # resolution for rendered figure regions
+
+tables:
+  strategy: lines_strict  # PyMuPDF table strategy; null disables table detection
+
+paragraph:
+  indent_pt: 6            # first-line indent that starts a new paragraph
+  line_break_factor: 1.6  # line gap (x font size) that starts a new paragraph
+
+hyphenation: true   # rejoin words split by a hyphen at a line end
+cover: true         # detect a full-page image on page 1 and use it as the cover
+links: true
+notes: true         # keep PDF text annotations (sticky notes, highlights with text)

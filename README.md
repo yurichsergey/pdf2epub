@@ -1,0 +1,209 @@
+# pdf2epub
+
+Deterministic conversion of text-based PDF books into reflowable EPUB 3 files.
+
+- Same input and same profile always give byte-identical output.
+- Text stays text, so readers can change the font size. Pages reflow to any screen.
+- Code listings become `<pre>` blocks that keep their indentation and scale with the font size.
+- Figures and graphics are saved as images with their captions. Tables become HTML tables.
+- Table of contents comes from the PDF bookmarks. Internal and external links are kept.
+- Running headers, footers and page numbers are removed.
+- Book-specific rules live in profiles. A profile can target a publisher, a book, or no publisher at all.
+
+No AI is used. Every decision comes from the PDF's text, fonts and drawing geometry plus the profile.
+
+Status: 0.1.0. Tested on one Manning-style book (329 pages, 12 chapters). The output passes
+epubcheck with no errors or warnings. Reading the output on a physical e-reader has not been checked yet.
+
+## Quick start
+
+### Option A: local virtual environment
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r requirements.txt
+.venv/bin/python -m pdf2epub convert book.pdf -o out/book.epub -p manning --epubcheck
+```
+
+### Option B: Docker
+
+```bash
+docker build -t pdf2epub .
+docker run --rm -v "$PWD:/work" -w /work pdf2epub convert book.pdf -o out/book.epub -p manning
+```
+
+The image runs `python -m pdf2epub`, so every command below works with either option.
+
+## Commands
+
+```bash
+# convert a PDF (writes the EPUB and <output>.qa.json)
+pdf2epub convert book.pdf -o out/book.epub -p generic
+pdf2epub convert book.pdf -o out/book.epub -p path/to/my-profile.yaml --dpi 200 --epubcheck
+
+# list fonts and sizes to help write a profile, plus the bookmark tree
+pdf2epub inspect book.pdf --limit 60 --outline 40
+
+# list shipped profiles
+pdf2epub profiles
+```
+
+`pdf2epub` above means `python -m pdf2epub` when the package is not installed.
+
+Options for `convert`:
+
+| option | meaning |
+| --- | --- |
+| `-p, --profile` | profile name (`generic`, `manning`) or a path to a YAML file |
+| `-o, --output` | output EPUB path |
+| `--qa` | QA report path (default `<output>.qa.json`) |
+| `--dpi` | figure resolution, overrides the profile |
+| `--backend` | PDF backend (currently `pymupdf`) |
+| `--epubcheck` | run epubcheck if installed, and add the result to the QA report |
+
+## Profiles
+
+A profile is a YAML file. Every key is optional.
+
+- `generic` makes no publisher assumptions. Roles come from font statistics: monospace text is code, text larger than the body size is a heading. It works on any PDF, but it is less accurate than a profile written for the book: on the sample it reports 454 headings (the `manning` profile gives 203).
+- `manning` extends `generic` with the font names and captions used by Manning Publications.
+
+Use `pdf2epub inspect` to see the fonts of a new book, then write a profile:
+
+```yaml
+# profiles/my-publisher.yaml
+name: my-publisher
+extends: generic            # optional; child rules take precedence
+language: en
+fallback: auto              # auto: unmatched text gets a role from font statistics; body: everything else is body
+
+fonts:                      # first matching rule wins
+  - {match: '^Minion-Bold$', min_size: 12, role: h1}   # regex on the font name, optional size range
+  - {match: 'Courier', role: code}
+  - {match: 'Minion', role: body}
+  - {match: 'Univers', role: figure_text}              # lettering inside figures
+
+captions:                   # regular expressions on the start of a line
+  figure: '^Figure\s+\d+'
+  listing: '^Listing\s+\d+'
+  table: '^Table\s+\d+'
+  max_size_ratio: 0.95      # a caption is set smaller than body text
+
+callout_labels: [NOTE, TIP, WARNING]   # boxes that start with these words
+
+running_head:
+  band_top: 40              # points from the top edge: text in this band is dropped
+  band_bottom: 40
+  patterns: []              # extra regexes for running heads near the edge
+  page_number: '^\s*\d{1,4}\s*$'
+
+images:
+  min_px: 20                # smaller images are treated as masks or bullets
+  dpi: 300                  # resolution for rendered figure regions
+
+tables:
+  strategy: lines_strict    # PyMuPDF table strategy; null disables table detection
+
+paragraph:
+  indent_pt: 6              # first-line indent that starts a paragraph
+  line_break_factor: 1.6    # vertical gap (times font size) that starts a paragraph
+
+hyphenation: true           # rejoin words split at a line end
+hyphen_keep: [high-throughput]   # words that keep their hyphen at a line end
+cover: true                 # a full-page image on page 1 becomes the cover
+links: true
+notes: true                 # keep PDF text annotations that have content
+metadata:                   # optional overrides
+  title: null
+  author: null
+```
+
+Run it with `pdf2epub convert book.pdf -p profiles/my-publisher.yaml -o out/book.epub`.
+
+Roles understood by the profile: `body`, `h1`, `h2`, `h3`, `code`, `caption`, `figure_text`, `ignore`.
+
+## Output
+
+`out/book.epub` is an EPUB 3 package. Its contents are a navigation document (`text/nav.xhtml`), one XHTML file per chapter (split at the bookmarks), `styles.css`, and `images/`. No NCX: EPUB 3 readers use the navigation document.
+
+`out/book.epub.qa.json` is the report for the conversion. Check these fields first:
+
+- `counts`: paragraphs, headings, code blocks, figures, tables, links.
+- `figures_extracted`, `figure_regions_skipped`, `figure_regions_over_text`: figure detection results.
+- `unattached_caption_samples`: captions that did not attach to a figure or listing. These show where detection missed something.
+- `unmatched_fonts`: fonts no profile rule covered. Add a rule if one of them carries real text.
+- `running_head_samples`: text removed as running heads. Check that nothing real was removed.
+- `epubcheck`: present when `--epubcheck` was used.
+
+## How it works
+
+Each stage is a module. `convert.py` only wires them together.
+
+| stage | module | what it does |
+| --- | --- | --- |
+| read | `backends/` | lines with fonts and positions, drawings, images, links, tables, annotations, outline |
+| join | `lines.py` | joins fragments that share a baseline ("Listing 2.1" + title) |
+| classify | `classify.py` | role per line: profile font rules, then font statistics |
+| bands | `convert.py` | drops running heads and page numbers |
+| cover | `convert.py` | a full-page image on page 1 becomes the cover |
+| figures | `figures.py` | clusters drawings and images, attaches captions, renders the regions |
+| tables | `tables.py`, backend | detected tables, checked for false positives |
+| structure | `structure.py` | paragraphs, headings, code, lists, callouts, hyphens, inline formatting, links |
+| chapters | `convert.py` | splits the flow at outline entries |
+| EPUB | `epub/` | XHTML, navigation document, OPF, CSS, deterministic zip |
+| QA | `qa.py`, `convert.py` | report and optional epubcheck |
+
+### Backends (the extraction library is replaceable)
+
+Only `pdf2epub/backends/` may import a PDF library. The rest of the code uses the neutral types in `pdf2epub/model.py`.
+
+The protocol is in `pdf2epub/backends/base.py`:
+
+- `open`, `close`, `page_count`, `metadata`, `outline`
+- `page(index, table_strategy)` returns a `RawPage` with lines, drawings, images, links, tables and notes
+- `render_region(index, rect, dpi)` returns PNG bytes
+
+The current backend is `pymupdf_backend.py`. A future `pdfminer_backend.py` (pdfminer.six for text, pypdfium2 for rendering) needs to implement the same methods and be registered in `pdf2epub/backends/__init__.py`. Nothing else changes.
+
+### Determinism
+
+- Output entries have fixed timestamps and a fixed order.
+- The book identifier is a UUID derived from the SHA-256 of the input PDF.
+- The modified date comes from the PDF's own date, not from the clock.
+- Images are rendered from the PDF with fixed parameters.
+
+The same input, profile, backend version and PyMuPDF version give the same bytes. Pin the PyMuPDF version (done in `requirements.txt`) because rendering details can change between releases.
+
+## Known limitations
+
+- **Figures are found by geometry.** Figures composed of many pieces are grouped by proximity. A figure that is far from its caption, or a caption set in an unusual place, stays unattached and is listed in the QA report.
+- **Annotations on listings** (small labels with brackets) are saved as small images placed after the listing.
+- **Hyphenation** at a line end is removed, except for words in `hyphen_keep` and for compounds that the book writes with a hyphen elsewhere. Other words that are really hyphenated can lose the hyphen. Add them to `hyphen_keep`.
+- **Single-line shell commands** become one-line code blocks. Some are console output, which is correct, but it means the code block count is higher than the number of captioned listings.
+- **Tables:** the `generic` profile uses PyMuPDF's line-based table finder, which can report diagrams as tables. On the sample book it finds 4 such false positives. The `manning` profile turns table detection off. Check `counts.tables` in the QA report and set `tables.strategy: null` in your profile if it is wrong.
+- **Columns:** text is read as a single column. Two-column books need a profile option that is not implemented yet.
+- **Scanned PDFs** (no text layer) are not supported. There is no OCR.
+- **Fixed-layout EPUB** is never produced, because it would break reflowing.
+
+## Tests
+
+```bash
+.venv/bin/pip install -r requirements-dev.txt
+.venv/bin/python -m pytest
+```
+
+- `tests/test_units.py` covers profiles, line joining, hyphenation, paragraphs, code blocks and tables.
+- `tests/test_end_to_end.py` builds a small PDF with a heading, paragraphs, code, a figure, links and an outline, converts it, and checks the result. It also converts twice and compares the bytes.
+- The sample book test runs only if the PDF is in the repository folder. The PDF is not committed (see Licence).
+
+## Licence and sample files
+
+- PyMuPDF is licensed under AGPL-3.0 or a commercial licence. Distributing software that uses it can require AGPL-3.0 for that software. Decide this before publishing binaries or a hosted service. A backend based on pdfminer.six (MIT) and pypdfium2 (Apache-2.0 or BSD) is the planned alternative.
+- The sample PDF used during development is copyrighted and is excluded by `.gitignore`. Do not commit books you do not have the right to share.
+
+## Roadmap
+
+- pdfminer.six + pypdfium2 backend (same protocol).
+- Two-column layout option in profiles.
+- Profile for more publishers, with a test book for each.
+- Optional page-list (`page-map`) that maps EPUB locations to the printed page numbers.

@@ -1,0 +1,195 @@
+"""Find figure regions on a page and attach their captions.
+
+A figure is a group of vector drawings, hairlines and raster images that sit
+close together, plus the figure lettering (role ``figure_text``) on them. The
+whole group is rendered as one picture. Graphics that enclose body text,
+code, captions or table text (callout boxes, listing bars, table cells) are
+not figures, so they are left alone.
+
+Lettering that belongs to no graphic stays as text.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from typing import List, Optional, Sequence, Set
+
+from .model import Line, RawPage, Rect
+from .profile import Profile
+
+TEXT_ROLES = {"body", "h1", "h2", "h3", "code", "caption"}
+BODY_ROLES = {"body", "h1", "h2", "h3", "code"}
+CLUSTER_PAD = 10.0      # pt; graphics this close together belong to one figure
+MIN_UNLABELLED = 40.0   # pt; smaller unlabelled groups without lettering are decoration
+MAX_CAPTION_GAP = 60.0  # pt between a figure and its caption
+MAX_SIDE_CAPTION = 200.0  # pt horizontally between a figure and a side caption
+MAX_LEADER = 60.0         # pt; hairlines longer than this are rules, not part of a figure
+SHORT_LABEL = 40          # characters; a short line inside a picture is a label of it
+MIN_GRAPHICS_FOR_LABELS = 5
+
+
+@dataclass
+class FigureRegion:
+    page: int
+    rect: Rect
+    caption: Optional[Line] = None
+    caption_index: Optional[int] = None
+    labelled: bool = False
+    lettering: List[int] = field(default_factory=list)   # line indices absorbed
+
+
+@dataclass
+class FigureResult:
+    figures: List[FigureRegion] = field(default_factory=list)
+    consumed: Set[int] = field(default_factory=set)   # indices of lines absorbed
+    skipped_clusters: int = 0
+    skipped_over_text: int = 0
+
+
+def _cluster(rects: Sequence[Rect], pad: float) -> List[List[int]]:
+    parent = list(range(len(rects)))
+
+    def find(i: int) -> int:
+        while parent[i] != i:
+            parent[i] = parent[parent[i]]
+            i = parent[i]
+        return i
+
+    padded = [r.expand(pad) for r in rects]
+    for i in range(len(rects)):
+        for j in range(i + 1, len(rects)):
+            if padded[i].intersects(padded[j]):
+                parent[find(i)] = find(j)
+    groups: dict = {}
+    for i in range(len(rects)):
+        groups.setdefault(find(i), []).append(i)
+    return [sorted(g) for g in sorted(groups.values(), key=lambda g: g[0])]
+
+
+def detect_figures(
+    raw: RawPage,
+    lines: Sequence[Line],
+    roles: Sequence[str],
+    kinds: Sequence[Optional[str]],
+    profile: Profile,
+    skip_images: bool = False,
+) -> FigureResult:
+    result = FigureResult()
+    page_area = raw.width * raw.height
+
+    # 1. graphics: drawings (hairlines included, they connect parts of a figure) and images
+    graphics: List[Rect] = []
+    for r in raw.drawings:
+        if r.area > 0.6 * page_area:
+            continue  # page backgrounds
+        if (r.width < 2 or r.height < 2) and max(r.width, r.height) > MAX_LEADER:
+            continue  # long rules (section dividers) would join unrelated text
+        graphics.append(r)
+    if not skip_images:
+        for im in raw.images:
+            if min(im.width_px, im.height_px) < profile.image_min_px:
+                continue
+            if im.rect.area > 0.6 * page_area:
+                continue
+            graphics.append(im.rect)
+
+    # 2. drop graphics that enclose body text (callout boxes, listing bars, table cells)
+    text_centres = [line.rect.center for line, role in zip(lines, roles) if role in TEXT_ROLES]
+    graphics = [g for g in graphics if not any(g.contains_point(x, y) for x, y in text_centres)]
+    # captions may sit inside a figure's box; only running text vetoes a figure
+    body_centres = [line.rect.center for line, role in zip(lines, roles) if role in BODY_ROLES]
+
+    # 3. lettering joins the graphics it sits on
+    lettering_idx = [i for i, role in enumerate(roles) if role == "figure_text"]
+    parts: List[Rect] = list(graphics) + [lines[i].rect for i in lettering_idx]
+    is_graphic = [True] * len(graphics) + [False] * len(lettering_idx)
+    if not graphics:
+        return result
+
+    def accept(group: List[int]) -> None:
+        gfx = [i for i in group if is_graphic[i]]
+        if not gfx:
+            return  # lettering on its own is text, not a picture
+        rect = parts[group[0]]
+        for i in group[1:]:
+            rect = rect.union(parts[i])
+        absorbed = [lettering_idx[i - len(graphics)] for i in group if not is_graphic[i]]
+        inside = [j for j, (line, role) in enumerate(zip(lines, roles))
+                  if role in BODY_ROLES and rect.contains_point(*line.rect.center)]
+        if inside:
+            # Short body-font labels inside a large picture are part of it. Code and
+            # longer text are never absorbed: they stay in the flow.
+            labels = [j for j in inside
+                      if roles[j] == "body" and len(lines[j].text.strip()) <= SHORT_LABEL]
+            if len(labels) == len(inside) and len(gfx) >= MIN_GRAPHICS_FOR_LABELS:
+                absorbed.extend(labels)
+            elif len(group) > 1:
+                # A brace or leader stuck to nearby text: try each piece on its own.
+                for member in group:
+                    accept([member])
+                return
+            else:
+                result.skipped_over_text += 1
+                return
+        result.figures.append(FigureRegion(page=raw.index, rect=rect, lettering=absorbed))
+
+    for group in _cluster(parts, pad=CLUSTER_PAD):
+        accept(group)
+
+    # 4. captions: attach each figure caption to the nearest region
+    for cap_idx, (line, kind) in enumerate(zip(lines, kinds)):
+        if kind != "figure" or cap_idx in result.consumed:
+            continue
+        cap = line
+        best = None
+        best_score = float("inf")
+        best_mode = ""
+        for fig in result.figures:
+            if fig.caption is not None:
+                continue
+            # horizontal distance: 0 when the caption shares columns with the figure
+            if cap.rect.x1 < fig.rect.x0:
+                hd = fig.rect.x0 - cap.rect.x1          # caption to the left (side caption)
+            elif cap.rect.x0 > fig.rect.x1:
+                hd = cap.rect.x0 - fig.rect.x1          # caption to the right (side caption)
+            else:
+                hd = 0.0
+            if hd > MAX_SIDE_CAPTION:
+                continue
+            if fig.rect.y1 <= cap.rect.y0 + 6:       # caption below the figure
+                gap, mode = cap.rect.y0 - fig.rect.y1, "below"
+            elif fig.rect.y0 >= cap.rect.y1 - 6:     # caption above the figure
+                gap, mode = fig.rect.y0 - cap.rect.y1, "above"
+            elif fig.rect.y0 < cap.rect.y0 - 10 and hd == 0.0:
+                gap, mode = 0.0, "inside"            # caption sits inside the lower edge of the box
+            elif fig.rect.y0 - 10 <= cap.rect.y0 <= fig.rect.y1 + 10:
+                gap, mode = 0.0, "side"              # caption beside the figure, same band
+            else:
+                continue
+            if gap > MAX_CAPTION_GAP:
+                continue
+            score = gap + 0.5 * hd
+            if score < best_score:
+                best, best_score, best_mode = fig, score, mode
+        if best is not None:
+            if best_mode == "inside" and best.rect.y0 < cap.rect.y0 - 10:
+                best.rect = Rect(best.rect.x0, best.rect.y0, best.rect.x1, cap.rect.y0 - 1)
+            best.caption = cap
+            best.caption_index = cap_idx
+            best.labelled = True
+            result.consumed.add(cap_idx)
+
+    # 5. keep a region if it is labelled, large, or carries lettering
+    kept: List[FigureRegion] = []
+    for fig in result.figures:
+        big = fig.rect.width >= MIN_UNLABELLED and fig.rect.height >= MIN_UNLABELLED
+        if fig.labelled or big or fig.lettering:
+            kept.append(fig)
+        else:
+            result.skipped_clusters += 1
+    result.figures = kept
+
+    # 6. lettering inside a kept region belongs to the picture; the rest stays text
+    for fig in result.figures:
+        result.consumed.update(fig.lettering)
+    return result

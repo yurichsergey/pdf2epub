@@ -1,0 +1,4 @@
+# Runtime dependencies. Pinned to what the tests were run with.
+# PyMuPDF is AGPL-3.0 or commercial; see README.md (Licence).
+PyMuPDF==1.26.7
+PyYAML==6.0.5
