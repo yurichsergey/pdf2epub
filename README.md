@@ -155,6 +155,11 @@ Formatting rules that the converter applies to every book (not per publisher):
   paragraphs broken by a picture, an indented step list, or a sidebar).
 - Text carried over a page break inside a box continues the same box.
 - Listing lines keep their indentation even where the PDF positions them by x instead of spaces.
+- Step numbers written inside running text ("1 ... 2 ...") become an ordered list, numbered as in the book.
+- Annotations next to a listing are kept as text after it, never mixed into the code.
+- Code wraps on narrow screens instead of being cut off; indentation is kept.
+- A picture that covers a line of text (5 percent or more of it) is not exported; the words
+  stay as text.
 
 `out/book.epub` is an EPUB 3 package. Its contents are a navigation document (`text/nav.xhtml`), one XHTML file per chapter (split at the bookmarks), `styles.css`, and `images/`. No NCX: EPUB 3 readers use the navigation document.
 
@@ -237,7 +242,8 @@ The same input, profile, backend version and PyMuPDF version give the same bytes
 ## Known limitations
 
 - **Listing annotations:** a bracket or arrow next to a listing is dropped; the words of the
-  annotation are kept as a paragraph after the listing.
+  annotation are kept as a paragraph after the listing. Each annotation is a separate paragraph,
+  so a listing with many annotations gets many short paragraphs.
 - **Unattached captions:** a few captions (about 20 on the sample) are not attached to their listing or
   picture; they stay as caption paragraphs. `unattached_caption_samples` lists them.
 - **Two-column layouts** are not supported.

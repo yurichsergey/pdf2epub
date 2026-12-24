@@ -35,12 +35,38 @@ def render_runs(runs: List[Run], href_for: HrefFor) -> str:
     return "".join(out)
 
 
+def _render_steps(runs: List[Run], href_for: HrefFor) -> str:
+    """A paragraph with step numbers ("1 ... 2 ...") becomes an ordered list. Text before
+    the first number stays a paragraph. Each item keeps its own number as ``value``."""
+    lead: List[Run] = []
+    items: List[tuple] = []
+    for r in runs:
+        if r.marker:
+            items.append((int(r.text), []))
+        elif items:
+            items[-1][1].append(r)
+        else:
+            lead.append(r)
+    out: List[str] = []
+    lead_html = render_runs(lead, href_for).strip()
+    if lead_html:
+        out.append(f"<p>{lead_html}</p>")
+    lis = []
+    for value, body in items:
+        body_html = render_runs(body, href_for).strip()
+        lis.append(f'<li value="{value}">{body_html}</li>')
+    out.append(f"<ol>{''.join(lis)}</ol>")
+    return "".join(out)
+
+
 def _caption_html(kind: str, runs: List[Run], href_for: HrefFor) -> str:
     return f'<p class="caption caption-{kind}">{render_runs(runs, href_for)}</p>'
 
 
 def render_block(block: Block, href_for: HrefFor) -> str:
     if isinstance(block, ParaBlock):
+        if block.kind == "p" and any(r.marker for r in block.runs):
+            return _render_steps(block.runs, href_for)
         inner = render_runs(block.runs, href_for)
         if block.kind == "note":
             return f'<aside class="pdf-note"><p>{inner}</p></aside>'

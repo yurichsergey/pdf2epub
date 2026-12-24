@@ -567,8 +567,13 @@ def convert(
                     r_status[i] = "annotation"
                 group.clear()
             for i in loose:
-                if group and (lines[i].rect.y0 - lines[group[-1]].rect.y1) > ANNOTATION_GAP * line_size(lines[i]):
-                    flush_group()
+                if group:
+                    prev = lines[group[-1]].rect
+                    cur = lines[i].rect
+                    gap = cur.y0 - prev.y1
+                    same_column = cur.x0 < prev.x1 + 4 and prev.x0 < cur.x1 + 4
+                    if gap > ANNOTATION_GAP * line_size(lines[i]) or not same_column:
+                        flush_group()
                 group.append(i)
             flush_group()
 
@@ -673,6 +678,18 @@ def convert(
             for c in out_chapters
         )
         formatting = formatting_metrics(paragraphs_all, shipped, "\n".join(pdf_text_parts))
+        code_with_prose = 0
+        annotation_with_code = 0
+        for p, raw in enumerate(raws):
+            for i, ln in enumerate(raw.lines):
+                st = status[p][i]
+                if roles[p][i] == "code" and st == "flow":
+                    if any(not sp.mono and len(sp.text.strip()) > 3 for sp in ln.spans):
+                        code_with_prose += 1
+                if st == "annotation" and any(sp.mono and sp.text.strip() for sp in ln.spans):
+                    annotation_with_code += 1
+        formatting["code_lines_with_prose"] = code_with_prose
+        formatting["annotation_lines_with_code"] = annotation_with_code
 
         cover_xhtml = cover_document(cover_name, profile.language) if cover_name else None
         title = profile.title or (meta.get("title") or "").strip() or Path(pdf_path).stem

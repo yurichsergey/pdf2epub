@@ -22,6 +22,7 @@ TEXT_ROLES = {"body", "h1", "h2", "h3", "code", "caption"}
 BODY_ROLES = {"body", "h1", "h2", "h3", "code"}
 CLUSTER_PAD = 10.0      # pt; graphics this close together belong to one figure
 MIN_UNLABELLED = 40.0   # pt; smaller unlabelled groups without lettering are decoration
+TEXT_COVER_SHARE = 0.05  # an unlabelled picture covering this share of a text line is not a picture
 MIN_ORNAMENT_W = 60.0  # pt; an unlabelled group narrower than this, with no lettering, is an ornament
 MIN_ORNAMENT_H = 40.0  # pt
 MAX_CAPTION_GAP = 60.0  # pt between a figure and its caption
@@ -98,6 +99,21 @@ def _caption_followers(
         out.append(j)
         prev = ln
     return out
+
+
+def _covers_text(rect: Rect, lines: Sequence[Line], roles: Sequence[str]) -> bool:
+    """True when the rectangle covers a quarter or more of any text line."""
+    for ln, ro in zip(lines, roles):
+        if ro not in TEXT_ROLES:
+            continue
+        area = ln.rect.area
+        if area <= 0:
+            continue
+        ix = min(rect.x1, ln.rect.x1) - max(rect.x0, ln.rect.x0)
+        iy = min(rect.y1, ln.rect.y1) - max(rect.y0, ln.rect.y0)
+        if ix > 0 and iy > 0 and ix * iy >= TEXT_COVER_SHARE * area:
+            return True
+    return False
 
 
 def detect_figures(
@@ -253,6 +269,11 @@ def detect_figures(
         big = fig.rect.width >= MIN_UNLABELLED and fig.rect.height >= MIN_UNLABELLED
         ornament = (not fig.labelled and not fig.lettering
                     and (fig.rect.width < MIN_ORNAMENT_W or fig.rect.height < MIN_ORNAMENT_H))
+        if not fig.labelled and _covers_text(fig.rect, lines, roles):
+            # an unlabelled graphic that sits on running text or code would cut that text
+            # in the picture: leave the text as text
+            result.skipped_over_text += 1
+            continue
         if ornament:
             result.skipped_ornaments += 1   # small, unlabelled, no lettering: a rule or ornament
         elif fig.labelled or big or fig.lettering:

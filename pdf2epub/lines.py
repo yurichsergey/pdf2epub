@@ -24,6 +24,14 @@ def _column_gap(a: Line, b: Line) -> float:
     return 0.0
 
 
+def _mono(line: Line) -> bool:
+    """A line is code when most of its characters are monospace. Code never joins prose:
+    a listing and the annotation beside it are separate columns even on one baseline."""
+    mono = sum(len(s.text) for s in line.spans if s.mono)
+    total = sum(len(s.text) for s in line.spans) or 1
+    return mono * 2 > total
+
+
 def _size(line: Line) -> float:
     return max((s.size for s in line.spans), default=10.0)
 
@@ -44,6 +52,7 @@ def merge_same_baseline(lines: List[Line]) -> List[Line]:
             if abs(cy - gy) <= _BASELINE_TOL * size and all(
                 (ln.rect.x1 <= o.rect.x0 + 1 or ln.rect.x0 >= o.rect.x1 - 1)
                 and _column_gap(ln, o) <= MAX_FRAGMENT_GAP * size
+                and _mono(ln) == _mono(o)
                 for o in g
             ):
                 target = g

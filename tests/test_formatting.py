@@ -217,3 +217,41 @@ def test_line_size_uses_characters_not_first_span():
                                               span("the rest of a sentence here", 5, 100, size=9.96)],
               page=0)
     assert line_size(ln) == 9.96
+
+
+# -- step numbers, code wrapping, pictures over text -----------------------------
+def test_step_numbers_become_an_ordered_list():
+    from pdf2epub.epub.xhtml import render_block
+    from pdf2epub.structure import ParaBlock, Run
+    runs = [Run("Intro text. "), Run("1", marker=True), Run(" A user submits the job. "),
+            Run("2", marker=True), Run(" The OS places the job in a queue.")]
+    html_out = render_block(ParaBlock(runs, kind="p"), lambda t: None)
+    assert html_out.startswith("<p>Intro text.</p>")
+    assert '<ol><li value="1">A user submits the job.</li><li value="2">The OS places the job in a queue.</li></ol>' in html_out
+
+
+def test_small_digits_are_step_markers_only_in_body_lines():
+    small = Span(text="2", font="FranklinGothic-Demi", size=6.96, bold=True, italic=False, mono=False,
+                 rect=Rect(200, 100, 206, 107))
+    text = Span(text="The operating system", font="Body", size=9.96, bold=False, italic=False, mono=False,
+                rect=Rect(206, 100, 300, 110))
+    ln = Line(rect=Rect(200, 100, 300, 110), spans=[small, text], page=0)
+    body_runs = runs_from_line(ln, [], steps=True)
+    assert body_runs[0].marker is True
+    plain_runs = runs_from_line(ln, [], steps=False)
+    assert not any(r.marker for r in plain_runs)
+
+
+def test_code_css_wraps_instead_of_clipping():
+    from pdf2epub.epub.writer import CSS
+    block = CSS[CSS.index("pre.code"):CSS.index("pre.code") + 400]
+    assert "white-space: pre-wrap" in block
+    assert "overflow-wrap: anywhere" in block
+
+
+def test_picture_covering_code_is_detected():
+    from pdf2epub.figures import _covers_text
+    code = Line(rect=Rect(102, 438, 356, 448), spans=[span("fmt.Println(x)", 102, 356, 438, 8.0, mono=True)], page=0)
+    picture = Rect(282, 390, 482, 466)
+    assert _covers_text(picture, [code], ["code"])
+    assert not _covers_text(Rect(400, 100, 480, 150), [code], ["code"])

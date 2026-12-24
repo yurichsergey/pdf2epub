@@ -40,6 +40,7 @@ class Run:
     strong: bool = False
     code: bool = False
     link: Optional[LinkTarget] = None
+    marker: bool = False     # a small step number ("2") that starts an item of an ordered list
 
 
 @dataclass
@@ -239,11 +240,23 @@ def _segments(sp: Span, links) -> List[Tuple[str, Optional[LinkTarget]]]:
     return out
 
 
-def runs_from_line(line: Line, links, code_mode: bool = False, plain: bool = False) -> List[Run]:
-    """Inline runs for a line. ``plain`` drops bold/italic (headings, captions)."""
+STEP_RATIO = 0.8   # a step number is set at most this share of the body size
+
+
+def _is_step(sp: Span, body: float) -> bool:
+    text = sp.text.strip()
+    return 1 <= len(text) <= 2 and text.isdigit() and sp.size <= STEP_RATIO * body
+
+
+def runs_from_line(line: Line, links, code_mode: bool = False, plain: bool = False,
+                   steps: bool = False) -> List[Run]:
+    """Inline runs for a line. ``plain`` drops bold/italic (headings, captions).
+    ``steps`` marks small step numbers so that a paragraph can become an ordered list."""
     runs: List[Run] = []
     prev: Optional[Span] = None
+    body = line_size(line)
     for sp in line.spans:
+        is_step_marker = steps and not code_mode and _is_step(sp, body)
         first = True
         for seg_text, seg_link in _segments(sp, links):
             text = _clean(seg_text)
@@ -261,9 +274,10 @@ def runs_from_line(line: Line, links, code_mode: bool = False, plain: bool = Fal
                 strong=sp.bold and not sp.mono and not plain,
                 code=sp.mono,
                 link=seg_link,
+                marker=is_step_marker,
             )
-            if runs and (runs[-1].em, runs[-1].strong, runs[-1].code, runs[-1].link) == (
-                run.em, run.strong, run.code, run.link
+            if runs and (runs[-1].em, runs[-1].strong, runs[-1].code, runs[-1].link, runs[-1].marker) == (
+                run.em, run.strong, run.code, run.link, run.marker
             ):
                 runs[-1].text += run.text
             else:
@@ -375,7 +389,8 @@ class BlockBuilder:
             self._feed_line(item)
         elif isinstance(item, CalloutItem):
             self._feed_callout(item)
-        elif item.floating and isinstance(self.cur, CodeBlock):
+        elif item.floating and isinstance(self.cur, (CodeBlock, CaptionBlock)):
+            # annotations wait until the listing (or its caption) is done
             self._floats.append(item.block)
         else:
             # A picture or table inside running text does not end the paragraph: the text
@@ -404,7 +419,8 @@ class BlockBuilder:
             self._floats = []
 
     def _open(self, block: Block) -> None:
-        self._flush_floats()
+        if not isinstance(block, CodeBlock):
+            self._flush_floats()   # a listing keeps the annotations waiting until it closes
         self.blocks.append(block)
         self.cur = block
 
@@ -453,7 +469,7 @@ class BlockBuilder:
             return False
         if self._prev_text.endswith("-"):
             return False  # a hyphenated break always continues the word
-        if self._para_lines < 2 or self._para_full < 0.6 * self._para_lines:
+        if self._para_lines < 2 or self._para_full < max(1, 0.5 * self._para_lines):
             return False
         return self._prev_x1 < item.right - SHORT_LINE_EM * self._prev_size
 
@@ -511,7 +527,7 @@ class BlockBuilder:
             return
 
         # body text (role "body") from here on
-        runs = runs_from_line(line, item.links)
+        runs = runs_from_line(line, item.links, steps=True)
         if not runs:
             self._remember(item, size)
             return

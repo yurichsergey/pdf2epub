@@ -30,9 +30,13 @@ p { margin: 0 0 0.6em 0; text-indent: 1.2em; text-align: left; }
 p.aside-p, aside.pdf-note p { text-indent: 0; }
 p.caption { font-family: sans-serif; font-size: 0.85em; margin: 0.8em 0 0.3em; text-indent: 0; }
 p.caption-listing { font-weight: bold; }
-pre.code { font-family: monospace; font-size: 0.85em; line-height: 1.3; white-space: pre;
-           overflow-x: auto; background: #f4f4f4; padding: 0.5em 0.7em; margin: 0.6em 0;
-           border-radius: 3px; }
+/* Code never disappears off the edge: long lines wrap instead of being clipped, and
+   indentation is kept. Readers that cannot scroll a block still show every character. */
+pre.code { font-family: monospace; font-size: 0.85em; line-height: 1.3; white-space: pre-wrap;
+           overflow-wrap: anywhere; max-width: 100%; background: #f4f4f4; padding: 0.5em 0.7em;
+           margin: 0.6em 0; border-radius: 3px; }
+ol { margin: 0.4em 0 0.8em 1.6em; padding: 0; }
+ol li { margin-bottom: 0.4em; text-indent: 0; }
 code { font-family: monospace; font-size: 0.9em; }
 figure { margin: 1em 0; text-align: center; }
 figure img { max-width: 100%; height: auto; }
