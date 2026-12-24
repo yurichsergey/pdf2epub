@@ -68,6 +68,8 @@ class Profile:
     sidebar_continued_label: str = "(continued)"
     sidebar_min_width: float = 200.0   # pt; a box narrower than this is not a sidebar
     sidebar_min_height: float = 40.0   # pt
+    listing_comment: str = "//"        # marker that starts a note written into a listing
+    listing_comment_width: int = 60    # characters per comment line, indent included
     generated_contents: List[Pattern] = field(default_factory=list)   # chapter titles replaced by a list
     cover: bool = True
     links: bool = True
@@ -190,6 +192,10 @@ def load_profile(ref: str) -> Profile:
     p.sidebar_continued_label = str(sb.get("continued_label", "(continued)"))
     p.sidebar_min_width = float(sb.get("min_width", 200.0))
     p.sidebar_min_height = float(sb.get("min_height", 40.0))
+
+    lc = raw.get("listing_comments", {}) or {}
+    p.listing_comment = str(lc.get("marker", "//"))
+    p.listing_comment_width = int(lc.get("width", 60))
 
     p.generated_contents = [
         _compile(x, "generated_contents") for x in (raw.get("generated_contents") or [])

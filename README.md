@@ -136,6 +136,9 @@ hyphen_keep: [high-throughput]   # words that keep their hyphen at a line end
 cover: true                 # a full-page image on page 1 becomes the cover
 links: true
 notes: true                 # keep PDF text annotations that have content
+listing_comments:           # notes tied to a listing line by an arrow or bracket
+  marker: "//"             # comment marker of the language ("#" for Python)
+  width: 60                # characters per comment line, indent included
 metadata:                   # optional overrides
   title: null
   author: null
@@ -156,7 +159,10 @@ Formatting rules that the converter applies to every book (not per publisher):
 - Text carried over a page break inside a box continues the same box.
 - Listing lines keep their indentation even where the PDF positions them by x instead of spaces.
 - Step numbers written inside running text ("1 ... 2 ...") become an ordered list, numbered as in the book.
-- Annotations next to a listing are kept as text after it, never mixed into the code.
+- A note that an arrow or bracket ties to a listing line is written into the listing as a comment
+  (`// ...`) above that line, at the same indent. The arrow is found from the drawing, so the note
+  goes on the line it points at. A note that no arrow or bracket ties to a listing line stays a
+  paragraph after the listing, and never mixes into the code.
 - Code wraps on narrow screens instead of being cut off; indentation is kept.
 - A picture that covers a line of text (5 percent or more of it) is not exported; the words
   stay as text.
@@ -171,6 +177,10 @@ Formatting rules that the converter applies to every book (not per publisher):
 - `counts`: paragraphs, headings, code blocks, figures, sidebars, tables, links.
 - `ornaments_skipped`: tiny unlabelled graphics (rules, arrows, bracket lines next to listings)
   that were not exported. Their text, when it is text, is kept as an annotation paragraph.
+- `code_comments`: notes written into listings, by how their target was found: `arrow`, `bracket`,
+  `position`.
+- `annotations_left_as_paragraphs`: notes that no listing line could be matched to.
+- `figure_regions_beside_code`: unlabelled pictures that shared rows with a listing and were not drawn.
 - `figures_extracted`, `figure_regions_skipped`, `figure_regions_over_text`: figure detection results.
 - `unattached_caption_samples`: captions that did not attach to a figure or listing. These show where detection missed something.
 - `unmatched_fonts`: fonts no profile rule covered. Add a rule if one of them carries real text.
@@ -198,7 +208,8 @@ out/raw/
 ```
 
 The `status` of a line says what happened to it: `flow` (became text), `dropped:running-head`,
-`cover`, `consumed:figure`, `consumed:table`, `consumed:callout`, `consumed:sidebar`, `annotation`.
+`cover`, `consumed:figure`, `consumed:table`, `consumed:callout`, `consumed:sidebar`, `annotation`,
+`code-comment` (a note written into a listing as a comment).
 
 ## How it works
 
@@ -212,6 +223,7 @@ Each stage is a module. `convert.py` only wires them together.
 | bands | `convert.py` | drops running heads and page numbers |
 | cover | `convert.py` | a full-page image on page 1 becomes the cover |
 | figures | `figures.py` | clusters drawings and images, attaches captions, renders the regions |
+| notes | `codenotes.py` | finds the listing line an arrow or bracket note points at, and writes the note as a comment |
 | tables | `tables.py`, backend | detected tables, checked for false positives |
 | structure | `structure.py` | paragraphs, headings, code, lists, callouts, hyphens, inline formatting, links |
 | chapters | `convert.py` | splits the flow at outline entries |
@@ -241,9 +253,12 @@ The same input, profile, backend version and PyMuPDF version give the same bytes
 
 ## Known limitations
 
-- **Listing annotations:** a bracket or arrow next to a listing is dropped; the words of the
-  annotation are kept as a paragraph after the listing. Each annotation is a separate paragraph,
-  so a listing with many annotations gets many short paragraphs.
+- **Listing annotations:** the arrow or bracket itself is not exported; the note's words are the
+  comment. A note that points at several lines is written once, above the first of them. A bracket
+  note goes above the first line the bracket spans, which can be the line above the one the note
+  describes when the bracket is long. A picture that shares rows with a listing is not drawn.
+- **Listing indentation:** in some listings the margin is taken from the most common line, so lines
+  indented past that margin can sit flush left. The comments follow the code's indent.
 - **Unattached captions:** a few captions (about 20 on the sample) are not attached to their listing or
   picture; they stay as caption paragraphs. `unattached_caption_samples` lists them.
 - **Two-column layouts** are not supported.

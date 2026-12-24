@@ -54,6 +54,12 @@ sidebars:
   min_width: 200
   min_height: 40
 
+# Notes beside a listing that an arrow or bracket ties to a code line are written
+# into the listing as comments, with this marker and wrapped to this width.
+listing_comments:
+  marker: "//"
+  width: 60
+
 # Chapter files whose title matches one of these are replaced by a generated,
 # clickable contents list built from the bookmarks (no printed page numbers).
 generated_contents: []

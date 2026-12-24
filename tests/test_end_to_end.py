@@ -93,6 +93,10 @@ def test_sample_book_counts(tmp_path):
     # running heads such as "CHAPTER 2 Dealing with threads" are gone from the text
     assert not re.search(r"<p>CHAPTER \d+", text)
     assert "highthroughput" not in text   # kept with its hyphen by the profile
+    # Listing 3.1: the arrow note sits above the line it points at, at the same indent
+    assert re.search(r"    // Allocates memory space for an integer variable\n    count := 5", text)
+    assert "Allocates memory space" not in re.sub(r"<pre.*?</pre>", "", text, flags=re.S)
+    assert sum(qa["code_comments"].values()) > 500   # about 900 notes in the book
 
 
 def test_raw_export_layout(sample_pdf, tmp_path):

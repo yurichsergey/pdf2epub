@@ -27,19 +27,20 @@ from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Set, Tuple
 
 from . import __version__
+from . import codenotes
 from .backends import get_backend
 from .classify import Classifier, body_size
 from .epub.writer import Book, Chapter, NavNode, write_epub
 from .epub.xhtml import chapter_document, cover_document
 from .figures import detect_figures
 from .lines import merge_same_baseline
-from .model import OutlineItem, RawPage, Rect
+from .model import Line, OutlineItem, RawPage, Rect, Span
 from .profile import Profile
 from .structure import (
     AnchorBlock, AsideBlock, BlockBuilder, CalloutItem, ContentsBlock, FigureBlock,
     HeadingBlock, LineItem, OtherItem, ParaBlock, Run, TableBlock, TocNode,
-    annotation_paragraph, append_runs, collect_compounds, line_size, note_paragraph,
-    runs_from_line, sort_page_items,
+    _restore_indent, annotation_paragraph, append_runs, collect_compounds, line_size,
+    note_paragraph, runs_from_line, sort_page_items,
 )
 from .tables import normalise_rows
 
@@ -412,6 +413,9 @@ def convert(
         figure_count = 0
         skipped_clusters = 0
         over_text_regions = 0
+        beside_code_regions = 0
+        comment_counts: Counter = Counter()
+        annotations_left = 0
         art_skipped = 0
         ornaments_skipped = 0
         figure_records: List[Dict] = []
@@ -434,6 +438,7 @@ def convert(
                 skipped_clusters += fig.skipped_clusters
                 ornaments_skipped += fig.skipped_ornaments
                 over_text_regions += fig.skipped_over_text
+                beside_code_regions += fig.skipped_beside_code
                 consumed |= fig.consumed
                 for i in fig.consumed:
                     r_status[i] = "consumed:figure"
@@ -549,30 +554,72 @@ def convert(
                                          kind="sidebar", continued=continued))
                 sidebar_count += 1
 
-            # 7e. figure lettering that was not absorbed by a picture: annotations
+            # 7e. figure lettering that was not absorbed by a picture: annotations. A note
+            #     that an arrow or bracket ties to a listing line becomes a comment above
+            #     that line; any other note stays a paragraph.
             loose = sorted(
                 (i for i in range(len(lines))
                  if i not in consumed and r_roles[i] == "figure_text"),
                 key=lambda i: (lines[i].rect.y0, lines[i].rect.x0),
             )
+            conns = codenotes.connectors(raw.drawings) if loose else []
+            conn_of = {i: codenotes.connector_index(lines[i].rect, conns) for i in loose}
+            code_rows = [(i, lines[i].rect) for i in range(len(lines)) if r_roles[i] == "code"]
             group: List[int] = []
+
             def flush_group() -> None:
+                nonlocal annotations_left
                 if not group:
                     return
                 text = " ".join(lines[i].text.strip() for i in group)
-                items.append(OtherItem(block=annotation_paragraph(text),
-                                       y0=lines[group[0]].rect.y0, page=p, floating=True))
-                for i in group:
-                    consumed.add(i)
-                    r_status[i] = "annotation"
+                k = conn_of[group[0]]
+                conn = conns[k] if k is not None else None
+                box = lines[group[0]].rect
+                for i in group[1:]:
+                    box = box.union(lines[i].rect)
+                hit = codenotes.find_target(box, conn, code_rows)
+                if hit is not None:
+                    target_idx, how = hit
+                    target = lines[target_idx]
+                    size = line_size(target)
+                    code_text = _restore_indent(target.raw_text.rstrip(), target, size, code_left)
+                    indent = len(code_text) - len(code_text.lstrip(" "))
+                    comment = codenotes.comment_lines(
+                        text, indent, width=profile.listing_comment_width,
+                        prefix=profile.listing_comment + " ",
+                    )
+                    for n, part in enumerate(comment):
+                        # just above the target, so the comment sorts before it and
+                        # the listing reads top to bottom
+                        y0 = target.rect.y0 - 0.5 + 0.01 * n
+                        rect = Rect(target.rect.x0, y0, target.rect.x1, y0 + size)
+                        note_line = Line(rect=rect, page=p, spans=[Span(
+                            text=part, font=target.spans[0].font, size=size, bold=False,
+                            italic=False, mono=True, rect=rect)])
+                        items.append(LineItem(line=note_line, role="code", kind=None, page=p,
+                                              margin=margin, links=links, right=right,
+                                              code_left=code_left))
+                    comment_counts[how] += 1
+                    for i in group:
+                        consumed.add(i)
+                        r_status[i] = "code-comment"
+                else:
+                    items.append(OtherItem(block=annotation_paragraph(text),
+                                           y0=lines[group[0]].rect.y0, page=p, floating=True))
+                    annotations_left += 1
+                    for i in group:
+                        consumed.add(i)
+                        r_status[i] = "annotation"
                 group.clear()
+
             for i in loose:
                 if group:
                     prev = lines[group[-1]].rect
                     cur = lines[i].rect
                     gap = cur.y0 - prev.y1
                     same_column = cur.x0 < prev.x1 + 4 and prev.x0 < cur.x1 + 4
-                    if gap > ANNOTATION_GAP * line_size(lines[i]) or not same_column:
+                    other_arrow = conn_of[i] != conn_of[group[-1]]
+                    if gap > ANNOTATION_GAP * line_size(lines[i]) or not same_column or other_arrow:
                         flush_group()
                 group.append(i)
             flush_group()
@@ -729,6 +776,9 @@ def convert(
             "figures_extracted": figure_count,
             "figure_regions_skipped": skipped_clusters,
             "figure_regions_over_text": over_text_regions,
+            "figure_regions_beside_code": beside_code_regions,
+            "code_comments": dict(sorted(comment_counts.items())),
+            "annotations_left_as_paragraphs": annotations_left,
             "chapter_opener_art_skipped": art_skipped,
             "ornaments_skipped": ornaments_skipped,
             "sidebars_found": sidebar_count,

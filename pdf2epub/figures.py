@@ -51,6 +51,7 @@ class FigureResult:
     skipped_clusters: int = 0
     skipped_over_text: int = 0
     skipped_ornaments: int = 0
+    skipped_beside_code: int = 0
 
 
 def _cluster(rects: Sequence[Rect], pad: float) -> List[List[int]]:
@@ -112,6 +113,18 @@ def _covers_text(rect: Rect, lines: Sequence[Line], roles: Sequence[str]) -> boo
         ix = min(rect.x1, ln.rect.x1) - max(rect.x0, ln.rect.x0)
         iy = min(rect.y1, ln.rect.y1) - max(rect.y0, ln.rect.y0)
         if ix > 0 and iy > 0 and ix * iy >= TEXT_COVER_SHARE * area:
+            return True
+    return False
+
+
+def _beside_code(rect: Rect, lines: Sequence[Line], roles: Sequence[str]) -> bool:
+    """True when the rectangle shares a row with a listing line. A picture next to
+    code is an annotation (an arrow or bracket with its note): the note becomes a
+    comment in the listing, so the picture is not drawn."""
+    for ln, ro in zip(lines, roles):
+        if ro != "code":
+            continue
+        if min(rect.y1, ln.rect.y1) - max(rect.y0, ln.rect.y0) > 2.0:
             return True
     return False
 
@@ -269,6 +282,9 @@ def detect_figures(
         big = fig.rect.width >= MIN_UNLABELLED and fig.rect.height >= MIN_UNLABELLED
         ornament = (not fig.labelled and not fig.lettering
                     and (fig.rect.width < MIN_ORNAMENT_W or fig.rect.height < MIN_ORNAMENT_H))
+        if not fig.labelled and _beside_code(fig.rect, lines, roles):
+            result.skipped_beside_code += 1
+            continue
         if not fig.labelled and _covers_text(fig.rect, lines, roles):
             # an unlabelled graphic that sits on running text or code would cut that text
             # in the picture: leave the text as text
