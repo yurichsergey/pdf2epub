@@ -13,6 +13,8 @@ extends: generic
 language: en
 
 fonts:
+  # Chapter titles are set at 30 pt in italic; running heads and contents are smaller
+  - {match: '^NewBaskerville-Italic$', min_size: 28, role: h1}
   # Chapter opener titles (13 pt bold italic). Running heads are 9 pt and
   # are removed by the header band rule, so this only matches titles.
   - {match: '^NewBaskerville-BoldItalic$', min_size: 12, role: h1}
@@ -47,11 +49,19 @@ captions:
 running_head:
   band_top: 40
   band_bottom: 40
-  page_number: '^\s*\d{1,4}\s*$'
+  page_number: '^\s*([0-9]{1,4}|[ivxlcdmIVXLCDM]{1,7})\s*$'
 
 images:
   min_px: 20
   dpi: 300
+
+chapter_opener:
+  min_size: 24         # the 30 pt title marks the opener page
+  skip_art: true       # the large numeral beside the title is decoration
+
+generated_contents:
+  - '^brief contents$'
+  - '^contents$'
 
 # This book set has no real tables. Detection found diagrams and code as tables,
 # so it is off for this profile. Enable it for a book that has tables.

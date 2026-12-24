@@ -28,7 +28,7 @@ running_head:
   band_top: 40          # points from the top edge
   band_bottom: 40       # points from the bottom edge
   patterns: []
-  page_number: '^\s*\d{1,4}\s*$'
+  page_number: '^\s*([0-9]{1,4}|[ivxlcdmIVXLCDM]{1,7})\s*$'   # arabic or roman
 
 images:
   min_px: 20            # smaller images are treated as masks or bullets
@@ -40,6 +40,23 @@ tables:
 paragraph:
   indent_pt: 6            # first-line indent that starts a new paragraph
   line_break_factor: 1.6  # line gap (x font size) that starts a new paragraph
+
+# Chapter openers: a line at least this large (pt) marks the opener page.
+# skip_art drops the decorative numeral and rule that sit beside the title.
+chapter_opener:
+  min_size: 0
+  skip_art: false
+
+# Boxed sidebars become their own block. "continued_label" is the text that starts
+# a sidebar carried over from the previous page; the label itself is removed.
+sidebars:
+  continued_label: "(continued)"
+  min_width: 200
+  min_height: 40
+
+# Chapter files whose title matches one of these are replaced by a generated,
+# clickable contents list built from the bookmarks (no printed page numbers).
+generated_contents: []
 
 hyphenation: true   # rejoin words split by a hyphen at a line end
 cover: true         # detect a full-page image on page 1 and use it as the cover

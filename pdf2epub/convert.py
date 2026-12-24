@@ -3,19 +3,22 @@
 Stages (each one is a separate module; this file only wires them together):
 
   1. backend.page()           read lines, drawings, images, links, tables
-  2. classify                 give each line a role
-  3. running heads            drop text inside the header and footer bands
-  4. cover                    full-page image on page 1 becomes the cover
-  5. figures / tables / callouts / notes -> items
-  6. structure                lines -> paragraphs, headings, code, lists
-  7. chapters from outline    split the flow at outline entries
-  8. epub writer              deterministic EPUB 3 package
+  2. lines                    join fragments that share a baseline
+  3. classify                 give each line a role
+  4. running heads            drop text inside the header and footer bands
+  5. cover                    full-page image on page 1 becomes the cover
+  6. figures, tables, callouts, sidebars, annotations, notes -> items
+  7. structure                lines -> paragraphs, headings, code, lists
+  8. chapters from outline    split the flow at outline entries; generated contents
+  9. epub writer              deterministic EPUB 3 package
+ 10. QA report and optional raw export (--raw-dir)
 """
 
 from __future__ import annotations
 
 import bisect
 import hashlib
+import html
 import re
 from collections import Counter
 from dataclasses import dataclass
@@ -33,14 +36,19 @@ from .lines import merge_same_baseline
 from .model import OutlineItem, RawPage, Rect
 from .profile import Profile
 from .structure import (
-    AnchorBlock, BlockBuilder, CalloutItem, FigureBlock, LineItem, OtherItem, TableBlock,
-    collect_compounds, note_paragraph, runs_from_line, sort_page_items,
+    AnchorBlock, AsideBlock, BlockBuilder, CalloutItem, ContentsBlock, FigureBlock,
+    HeadingBlock, LineItem, OtherItem, ParaBlock, Run, TableBlock, TocNode,
+    annotation_paragraph, append_runs, collect_compounds, line_size, note_paragraph,
+    runs_from_line, sort_page_items,
 )
 from .tables import normalise_rows
 
 _PDF_DATE = re.compile(
     r"D:(\d{4})(\d{2})?(\d{2})?(\d{2})?(\d{2})?(\d{2})?([+-Z])?(\d{2})?'?(\d{2})?'?"
 )
+BODY_ROLES = ("body", "h1", "h2", "h3", "caption")
+EDGE_FRACTION = 0.12     # running heads and page numbers sit in the top and bottom 12 %
+ANNOTATION_GAP = 1.5     # x font size between annotation lines that belong together
 
 
 @dataclass
@@ -49,6 +57,9 @@ class ConvertResult:
     qa: Dict
 
 
+# --------------------------------------------------------------------------
+# small helpers
+# --------------------------------------------------------------------------
 def _sha256(path: str) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as fh:
@@ -75,11 +86,28 @@ def _modified_iso(raw_date: str) -> str:
 def _mode_x0(lines: Sequence, roles: Sequence[str]) -> float:
     counts: Counter = Counter()
     for line, role in zip(lines, roles):
-        if role in ("body", "h1", "h2", "h3", "caption") and line.text.strip():
+        if role in BODY_ROLES and line.text.strip():
             counts[round(line.rect.x0)] += 1
     if not counts:
         return 0.0
     return float(counts.most_common(1)[0][0])
+
+
+def _mode_code_x0(lines: Sequence, roles: Sequence[str]) -> float:
+    """Left edge of the listings on this page; lines indented past it get their spaces back."""
+    counts: Counter = Counter()
+    for line, role in zip(lines, roles):
+        if role == "code" and line.text.strip():
+            counts[round(line.rect.x0)] += 1
+    return float(counts.most_common(1)[0][0]) if counts else 0.0
+
+
+def _right_edge(lines: Sequence, roles: Sequence[str]) -> float:
+    """Right edge of the text column on this page (90th percentile of line ends)."""
+    xs = sorted(round(ln.rect.x1, 1) for ln, r in zip(lines, roles) if r in BODY_ROLES and ln.text.strip())
+    if len(xs) < 5:
+        return 0.0
+    return xs[int(0.9 * (len(xs) - 1))]
 
 
 def _clip(rect: Rect, page_w: float, page_h: float) -> Rect:
@@ -103,6 +131,22 @@ def _split_points(outline: List[OutlineItem]) -> List[Tuple[int, str]]:
     return sorted(points, key=lambda t: t[0])
 
 
+def build_toc(outline: List[OutlineItem], depth: int, skip: Sequence = ()) -> List[TocNode]:
+    """Nested contents tree from the bookmarks, down to ``depth`` levels. Entries whose
+    title matches ``skip`` (the contents pages themselves) are left out."""
+    root: List[TocNode] = []
+    stack: List[Tuple[int, List[TocNode]]] = [(0, root)]
+    for o in outline:
+        if o.level > depth or any(rx.search(o.title) for rx in skip if rx is not None):
+            continue
+        node = TocNode(title=o.title, page=o.page if o.page >= 0 else None)
+        while stack[-1][0] >= o.level:
+            stack.pop()
+        stack[-1][1].append(node)
+        stack.append((o.level, node.children))
+    return root
+
+
 def _nav_from_outline(outline: List[OutlineItem], file_for_page) -> List[NavNode]:
     root: List[NavNode] = []
     stack: List[Tuple[int, List[NavNode]]] = [(0, root)]
@@ -118,18 +162,93 @@ def _nav_from_outline(outline: List[OutlineItem], file_for_page) -> List[NavNode
     return root
 
 
-def _count_blocks(blocks, counts: Counter) -> None:
-    from .structure import (
-        AnchorBlock, AsideBlock, CaptionBlock, CodeBlock, HeadingBlock, ListBlock, ParaBlock,
-    )
+def _ensure_heading(blocks: List, title: str) -> List:
+    """A chapter starts with its title as an h1 unless its opener already has one."""
+    if not title or title == "Front matter":
+        return blocks
+    head = blocks[:8]
+    if any(isinstance(b, HeadingBlock) and b.level == 1 for b in head):
+        return blocks
+    at = 0
+    while at < len(blocks) and isinstance(blocks[at], AnchorBlock):
+        at += 1
+    return blocks[:at] + [HeadingBlock(1, [Run(title)])] + blocks[at:]
+
+
+def _walk(blocks, fn) -> None:
     for b in blocks:
         if isinstance(b, AsideBlock):
-            counts["callouts"] += 1
-            _count_blocks(b.blocks, counts)
-            continue
+            _walk(b.blocks, fn)
+        fn(b)
+
+
+def _block_texts(blocks) -> Tuple[List[str], List[str]]:
+    """(body paragraph texts, every text outside code) for the formatting audit."""
+    from .structure import CaptionBlock, FigureBlock as Fig, ListBlock as Lst, TableBlock as Tbl
+
+    paras: List[str] = []
+    texts: List[str] = []
+
+    def visit(b) -> None:
         if isinstance(b, ParaBlock):
-            counts["notes" if b.kind == "note" else "paragraphs"] += 1
-        elif isinstance(b, HeadingBlock):
+            t = "".join(r.text for r in b.runs)
+            texts.append(t)
+            if b.kind in ("p", "aside"):
+                paras.append(t)
+        elif isinstance(b, (HeadingBlock, CaptionBlock)):
+            texts.append("".join(r.text for r in b.runs))
+        elif isinstance(b, Lst):
+            texts.extend("".join(r.text for r in item) for item in b.items)
+        elif isinstance(b, Fig) and b.caption:
+            texts.append("".join(r.text for r in b.caption))
+        elif isinstance(b, Tbl):
+            texts.extend(cell for row in b.rows for cell in row)
+
+    _walk(blocks, visit)
+    return paras, texts
+
+
+_WORD = re.compile(r"[a-z]{3,}")
+
+
+def _no_hyphens(text: str) -> str:
+    """Lower case, with line-end hyphens joined and inner hyphens removed, so that
+    "sim-/ply" and "simply" count as the same word on both sides of the audit."""
+    text = re.sub(r"-\s*\n\s*", "", text)
+    return text.replace("-", "").lower()
+
+
+def formatting_metrics(paragraphs: List[str], epub_text: str, pdf_text: str) -> Dict:
+    """Numbers that show whether the text was rebuilt correctly. Lower is better for the
+    first four; recall is the share of the PDF's words that the EPUB contains."""
+    lower_start = sum(1 for p in paragraphs if p[:1].islower())
+    short = sum(1 for p in paragraphs if len(p.strip()) <= 2)
+    hyphen_end = sum(1 for p in paragraphs if p.rstrip().endswith("-"))
+    fragment = sum(1 for p in paragraphs if len(p) < 40 and not re.search(r"[.!?:)”\"’]$", p.strip()))
+    pdf_words = Counter(_WORD.findall(_no_hyphens(pdf_text)))
+    epub_words = Counter(_WORD.findall(_no_hyphens(epub_text)))
+    total = sum(pdf_words.values()) or 1
+    kept = sum(min(c, epub_words.get(w, 0)) for w, c in pdf_words.items())
+    return {
+        "paragraphs": len(paragraphs),
+        "lowercase_start": lower_start,
+        "fragments_under_40_chars": fragment,
+        "one_or_two_chars": short,
+        "ending_in_hyphen": hyphen_end,
+        "word_recall": round(kept / total, 4),
+    }
+
+
+def _count_blocks(blocks, counts: Counter) -> None:
+    from .structure import CaptionBlock, CodeBlock, HeadingBlock as H, ListBlock
+
+    def visit(b) -> None:
+        if isinstance(b, AsideBlock):
+            counts["sidebars" if b.kind == "sidebar" else "callouts"] += 1
+        elif isinstance(b, ParaBlock):
+            key = {"note": "notes", "annotation": "annotations"}.get(b.kind, "paragraphs")
+            counts[key] += 1
+        elif isinstance(b, H):
             counts["headings"] += 1
         elif isinstance(b, CodeBlock):
             counts["code_blocks"] += 1
@@ -147,48 +266,56 @@ def _count_blocks(blocks, counts: Counter) -> None:
             counts["captions_unattached"] += 1
         elif isinstance(b, AnchorBlock):
             counts["anchors"] += 1
+        elif isinstance(b, ContentsBlock):
+            counts["generated_contents"] += 1
 
-
-def _unattached_captions(blocks, out: List[str]) -> None:
-    from .structure import AsideBlock, CaptionBlock
-    for b in blocks:
-        if isinstance(b, AsideBlock):
-            _unattached_captions(b.blocks, out)
-        elif isinstance(b, CaptionBlock) and len(out) < 40:
-            out.append("".join(r.text for r in b.runs).strip()[:90])
+    _walk(blocks, visit)
 
 
 def _link_counts(blocks, counts: Counter) -> None:
-    from .structure import AsideBlock, ListBlock, ParaBlock, HeadingBlock, CaptionBlock, FigureBlock, TableBlock
-    def runs_of(b):
+    from .structure import CaptionBlock, ListBlock as Lst
+
+    def runs_of(b) -> List[Run]:
         if isinstance(b, (ParaBlock, HeadingBlock, CaptionBlock)):
             return b.runs
         if isinstance(b, FigureBlock):
             return b.caption or []
+        if isinstance(b, Lst):
+            return [r for item in b.items for r in item]
         return []
-    for b in blocks:
-        if isinstance(b, AsideBlock):
-            _link_counts(b.blocks, counts)
-            continue
-        if isinstance(b, ListBlock):
-            for item in b.items:
-                for r in item:
-                    if r.link:
-                        counts["links_" + r.link[0]] += 1
-            continue
+
+    def visit(b) -> None:
         for r in runs_of(b):
             if r.link:
                 counts["links_" + r.link[0]] += 1
 
+    _walk(blocks, visit)
 
+
+def _unattached_captions(blocks, out: List[str]) -> None:
+    from .structure import CaptionBlock
+
+    def visit(b) -> None:
+        if isinstance(b, CaptionBlock) and len(out) < 40:
+            out.append("".join(r.text for r in b.runs).strip()[:90])
+
+    _walk(blocks, visit)
+
+
+# --------------------------------------------------------------------------
+# the pipeline
+# --------------------------------------------------------------------------
 def convert(
     pdf_path: str,
     profile: Profile,
     out_path: str,
     backend_name: str = "pymupdf",
     dpi: Optional[int] = None,
+    raw_dir: Optional[str] = None,
 ) -> ConvertResult:
-    warnings: List[str] = []
+    from .rawexport import write_raw   # imported here: only needed with --raw-dir
+
+    figure_warnings: List[str] = []
     sha = _sha256(pdf_path)
     backend = get_backend(backend_name)
     backend.open(pdf_path)
@@ -199,18 +326,19 @@ def convert(
         render_dpi = dpi or profile.dpi
         table_strategy = profile.table_strategy
 
-        # 1. read every page through the backend
+        # 1-2. read every page, join baseline fragments
         raws: List[RawPage] = [backend.page(i, table_strategy) for i in range(n_pages)]
         for raw in raws:
             raw.lines = merge_same_baseline(raw.lines)
 
-        # 2. classify lines
+        # 3. classify lines
         all_lines = [ln for raw in raws for ln in raw.lines]
         body = body_size(all_lines)
         compounds = collect_compounds(ln.text for ln in all_lines) | set(profile.hyphen_keep)
         clf = Classifier(profile, body)
         roles: List[List[str]] = []
         kinds: List[List[Optional[str]]] = []
+        status: List[List[str]] = []
         for raw in raws:
             r_roles, r_kinds = [], []
             for line in raw.lines:
@@ -219,8 +347,9 @@ def convert(
                 r_kinds.append(kind)
             roles.append(r_roles)
             kinds.append(r_kinds)
+            status.append(["flow"] * len(raw.lines))
 
-        # 3. running heads: band text and page numbers are dropped
+        # 4. running heads and page numbers: text in the top and bottom bands
         dropped_samples: List[str] = []
         dropped_count = 0
         for p, raw in enumerate(raws):
@@ -235,14 +364,15 @@ def convert(
                 text = line.text.strip()
                 is_number = bool(profile.page_number_re and profile.page_number_re.search(text))
                 is_pattern = any(rx.search(text) for rx in profile.running_head_patterns if rx)
-                near_edge = line.rect.y1 <= H * 0.1 or line.rect.y0 >= H * 0.9
+                near_edge = line.rect.y1 <= H * EDGE_FRACTION or line.rect.y0 >= H * (1 - EDGE_FRACTION)
                 if in_band or (near_edge and (is_number or is_pattern)):
                     roles[p][i] = "ignore"
+                    status[p][i] = "dropped:running-head"
                     dropped_count += 1
                     if len(dropped_samples) < 12:
                         dropped_samples.append(f"p{p + 1}: {text[:70]}")
 
-        # 4. cover: a full-page image on the first page
+        # 5. cover: a full-page image on the first page
         cover_name: Optional[str] = None
         images: Dict[str, bytes] = {}
         cover_page_skipped = False
@@ -257,8 +387,9 @@ def convert(
                 cover_page_skipped = True
                 for i in range(len(roles[0])):
                     roles[0][i] = "ignore"
+                    status[0][i] = "cover"
 
-        # 5. link targets, outline pages and chapter splits decide anchors
+        # 6. split points, anchors, chapter openers
         split = _split_points(outline)
         split_map = {page: title for page, title in split}
         link_targets: Set[int] = set()
@@ -269,57 +400,88 @@ def convert(
                         link_targets.add(lk.target_page)
         anchor_pages: Set[int] = {o.page for o in outline if o.page >= 0} | link_targets | set(split_map)
 
-        # 6. figures, tables, callouts, notes and line items per page
+        opener_pages: Set[int] = set()
+        if profile.opener_min_size > 0:
+            for p, raw in enumerate(raws):
+                if any(roles[p][i] == "h1" and line_size(ln) >= profile.opener_min_size
+                       for i, ln in enumerate(raw.lines)):
+                    opener_pages.add(p)
+
+        # 7. per page: figures, tables, callouts, sidebars, annotations, notes, line items
         page_items: Dict[int, List] = {}
         figure_count = 0
         skipped_clusters = 0
         over_text_regions = 0
-        figure_warnings: List[str] = []
+        art_skipped = 0
+        ornaments_skipped = 0
+        figure_records: List[Dict] = []
+        sidebar_count = 0
         for p, raw in enumerate(raws):
             lines = raw.lines
             r_roles = roles[p]
             r_kinds = kinds[p]
+            r_status = status[p]
             links = raw.links if profile.links else []
+            right = _right_edge(lines, r_roles)
+            code_left = _mode_code_x0(lines, r_roles)
+            margin = _mode_x0(lines, r_roles)
             items: List = []
             consumed: Set[int] = set()
 
+            # 7a. figures
             if not (cover_page_skipped and p == 0):
                 fig = detect_figures(raw, lines, r_roles, r_kinds, profile)
                 skipped_clusters += fig.skipped_clusters
+                ornaments_skipped += fig.skipped_ornaments
                 over_text_regions += fig.skipped_over_text
                 consumed |= fig.consumed
-                for k, region in enumerate(fig.figures, start=1):
+                for i in fig.consumed:
+                    r_status[i] = "consumed:figure"
+                for region in fig.figures:
+                    if p in opener_pages and profile.opener_skip_art and not region.labelled:
+                        art_skipped += 1
+                        continue   # decorative numeral beside a chapter title
                     figure_count += 1
                     rect = _clip(region.rect.expand(1.0), raw.width, raw.height)
-                    name = f"fig-p{p + 1:03d}-{k:02d}.png"
+                    name = f"fig-p{p + 1:03d}-{len([r for r in figure_records if r['page'] == p]) + 1:02d}.png"
                     images[name] = backend.render_region(p, rect, render_dpi)
                     caption_runs = None
                     alt = "Figure"
+                    caption_text = None
                     if region.caption is not None:
-                        caption_runs = runs_from_line(region.caption, links)
-                        alt = region.caption.text.strip()[:200]
+                        caption_runs = runs_from_line(region.caption, links, plain=True)
+                        for j in region.caption_extra:
+                            append_runs(caption_runs, runs_from_line(lines[j], links, plain=True), hyphenation=False)
+                        caption_text = "".join(r.text for r in caption_runs).strip()
+                        alt = caption_text[:200]
                     else:
                         figure_warnings.append(f"p{p + 1}: unlabelled figure saved as {name}")
                     block = FigureBlock(image=name, caption=caption_runs, alt=alt)
                     items.append(OtherItem(block=block, y0=rect.y0, page=p,
                                            floating=region.caption is None))
+                    figure_records.append({
+                        "file": name, "page": p, "rect": [round(rect.x0, 1), round(rect.y0, 1), round(rect.x1, 1), round(rect.y1, 1)],
+                        "labelled": region.labelled, "caption": caption_text,
+                        "caption_lines": ([region.caption_index] if region.caption_index is not None else [])
+                        + list(region.caption_extra),
+                    })
 
-            # tables
+            # 7b. tables (off unless the profile enables them)
             for t in raw.tables:
                 rows = normalise_rows(t)
                 if rows is None:
                     continue
-                # a listing or a contents page is not a table: reject if code or captions sit inside
                 if any(r_roles[i] in ("code", "caption") and t.rect.contains_point(*line.rect.center)
                        for i, line in enumerate(lines)):
                     continue
                 for i, line in enumerate(lines):
-                    if t.rect.contains_point(*line.rect.center):
+                    if t.rect.contains_point(*line.rect.center) and i not in consumed:
                         consumed.add(i)
+                        r_status[i] = "consumed:table"
                 items.append(OtherItem(block=TableBlock(rows=rows), y0=t.rect.y0, page=p))
 
-            # callout boxes: a drawing rectangle that encloses a callout label
-            boxes_used: Set[int] = set()
+            # 7c. callout boxes: a drawing that encloses a callout label
+            boxes_used: Set[Tuple[float, float, float, float]] = set()
             for i, line in enumerate(lines):
                 if i in consumed or r_roles[i] == "ignore" or not clf.is_callout_label(line.text):
                     continue
@@ -335,43 +497,96 @@ def convert(
                 if key in boxes_used:
                     continue
                 boxes_used.add(key)
-                members = []
-                for j, other in enumerate(lines):
-                    if j in consumed or r_roles[j] == "ignore":
-                        continue
-                    if box.contains_point(*other.rect.center):
-                        members.append(j)
+                members = [j for j, other in enumerate(lines)
+                           if j not in consumed and r_roles[j] != "ignore"
+                           and box.contains_point(*other.rect.center)]
                 if not members:
                     continue
-                margin = min(lines[j].rect.x0 for j in members)
+                margin_box = min(lines[j].rect.x0 for j in members)
                 member_items = [
                     LineItem(line=lines[j], role=r_roles[j], kind=r_kinds[j], page=p,
-                             margin=margin, links=links)
+                             margin=margin_box, links=links, right=right)
                     for j in sorted(members, key=lambda j: (lines[j].rect.y0, lines[j].rect.x0))
                 ]
-                consumed.update(members)
-                items.append(CalloutItem(lines=member_items, y0=box.y0, page=p))
+                for j in members:
+                    consumed.add(j)
+                    r_status[j] = "consumed:callout"
+                items.append(CalloutItem(lines=member_items, y0=box.y0, page=p, kind="callout"))
 
-            # PDF annotations
+            # 7d. sidebars: any other box that holds body text (may continue from the previous page)
+            for box in sorted(raw.drawings, key=lambda d: d.area):
+                if box.width < profile.sidebar_min_width or box.height < profile.sidebar_min_height:
+                    continue
+                if box.area > 0.6 * raw.width * raw.height:
+                    continue
+                key = (round(box.x0, 1), round(box.y0, 1), round(box.x1, 1), round(box.y1, 1))
+                if key in boxes_used:
+                    continue
+                inside = [j for j, other in enumerate(lines)
+                          if j not in consumed and r_roles[j] != "ignore"
+                          and box.contains_point(*other.rect.center)]
+                if sum(1 for j in inside if r_roles[j] in BODY_ROLES) < 2:
+                    continue
+                if any(r_roles[j] == "code" for j in inside):
+                    continue  # a listing on a grey background, not a sidebar
+                boxes_used.add(key)
+                members = sorted(inside, key=lambda j: (lines[j].rect.y0, lines[j].rect.x0))
+                continued = bool(members) and lines[members[0]].text.strip() == profile.sidebar_continued_label
+                for j in members:
+                    consumed.add(j)
+                    r_status[j] = "consumed:sidebar"
+                if continued:
+                    members = members[1:]
+                if not members:
+                    continue
+                margin_box = min(lines[j].rect.x0 for j in members)
+                member_items = [
+                    LineItem(line=lines[j], role=r_roles[j], kind=r_kinds[j], page=p,
+                             margin=margin_box, links=links, right=right)
+                    for j in members
+                ]
+                items.append(CalloutItem(lines=member_items, y0=box.y0, page=p,
+                                         kind="sidebar", continued=continued))
+                sidebar_count += 1
+
+            # 7e. figure lettering that was not absorbed by a picture: annotations
+            loose = sorted(
+                (i for i in range(len(lines))
+                 if i not in consumed and r_roles[i] == "figure_text"),
+                key=lambda i: (lines[i].rect.y0, lines[i].rect.x0),
+            )
+            group: List[int] = []
+            def flush_group() -> None:
+                if not group:
+                    return
+                text = " ".join(lines[i].text.strip() for i in group)
+                items.append(OtherItem(block=annotation_paragraph(text),
+                                       y0=lines[group[0]].rect.y0, page=p, floating=True))
+                for i in group:
+                    consumed.add(i)
+                    r_status[i] = "annotation"
+                group.clear()
+            for i in loose:
+                if group and (lines[i].rect.y0 - lines[group[-1]].rect.y1) > ANNOTATION_GAP * line_size(lines[i]):
+                    flush_group()
+                group.append(i)
+            flush_group()
+
+            # 7f. PDF annotations
             if profile.notes:
                 for note in raw.notes:
                     items.append(OtherItem(block=note_paragraph(note.text), y0=note.rect.y0, page=p))
 
-            # remaining lines
-            margin = _mode_x0(lines, r_roles)
+            # 7g. remaining lines
             for i, line in enumerate(lines):
-                if i in consumed:
+                if i in consumed or r_roles[i] == "ignore":
                     continue
-                role = r_roles[i]
-                if role == "ignore":
-                    continue
-                if role == "figure_text":
-                    role = "body"   # lettering outside any figure region stays as text
-                items.append(LineItem(line=line, role=role, kind=r_kinds[i], page=p,
-                                      margin=margin, links=links))
+                items.append(LineItem(line=line, role=r_roles[i], kind=r_kinds[i], page=p,
+                                      margin=margin, links=links, right=right,
+                                      code_left=code_left))
             page_items[p] = sort_page_items(items)
 
-        # 7. flow: split chapters at outline entries, or at h1 when there is no outline
+        # 8. flow: split chapters at outline entries, or at h1 when there is no outline
         chapters_built: List[Tuple[str, int, List]] = []
         state: Dict = {"builder": None, "title": "Front matter", "start": 0}
 
@@ -396,15 +611,12 @@ def convert(
                 state["builder"].add_anchor(f"pg{p + 1}")
             for item in page_items.get(p, []):
                 if not outline and isinstance(item, LineItem) and item.role == "h1":
-                    # no outline: each top-level heading starts a chapter
                     if any(not isinstance(b, AnchorBlock) for b in state["builder"].blocks):
                         new_builder(_heading_title(item), p)
                 state["builder"].feed(item)
         new_builder("", n_pages)
-        # the last call only closes the final chapter; drop its empty placeholder
         chapters_built = [c for c in chapters_built if c[2]]
 
-        # file names and page -> file mapping
         starts = [start for _, start, _ in chapters_built]
         file_names = [f"chapter-{i + 1:03d}.xhtml" for i in range(len(chapters_built))]
 
@@ -420,24 +632,49 @@ def convert(
                 return f"{file_for_page(int(value))}#pg{int(value) + 1}"
             return None
 
-        # 8. render chapters
+        # 9. render chapters: generated contents, headings, markup
         out_chapters: List[Chapter] = []
         counts: Counter = Counter()
         unattached: List[str] = []
+        paragraphs_all: List[str] = []
+        texts_all: List[str] = []
+        chapter_dump: List[Dict] = []
         for (title, start, blocks), file_name in zip(chapters_built, file_names):
+            if any(p.search(title or "") for p in profile.generated_contents if p is not None):
+                depth = 2 if "brief" in (title or "").lower() else 4
+                anchors = [b for b in blocks if isinstance(b, AnchorBlock)]
+                blocks = anchors + [HeadingBlock(1, [Run(title)]), ContentsBlock(build_toc(outline, depth, profile.generated_contents))]
+            else:
+                blocks = _ensure_heading(blocks, title)
             _count_blocks(blocks, counts)
             _link_counts(blocks, counts)
             _unattached_captions(blocks, unattached)
+            paras, texts = _block_texts(blocks)
+            paragraphs_all.extend(paras)
+            texts_all.extend(texts)
             doc = chapter_document(title or "Chapter", blocks, href_for, profile.language)
             out_chapters.append(Chapter(file_name=f"text/{file_name}", title=title or "Chapter", xhtml=doc))
+            chapter_dump.append({"file": file_name, "title": title, "start_page": start, "blocks": blocks})
 
         nav = _nav_from_outline(outline, file_for_page) if outline else [
             NavNode(title=c.title, href=f"text/{file_for_page(s)}")
             for c, (_, s, _) in zip(out_chapters, chapters_built)
         ]
 
-        cover_xhtml = cover_document(cover_name, profile.language) if cover_name else None
+        # 10. formatting audit against the PDF's own text (body, headings, captions)
+        pdf_text_parts: List[str] = []
+        for p, raw in enumerate(raws):
+            for i, line in enumerate(raw.lines):
+                if roles[p][i] in BODY_ROLES and status[p][i] in ("flow", "consumed:sidebar", "consumed:callout"):
+                    pdf_text_parts.append(line.text)
+        # measure the shipped XHTML (tags stripped), not the intermediate blocks
+        shipped = "\n".join(
+            html.unescape(re.sub(r"<[^>]+>", " ", re.sub(r"<pre.*?</pre>", " ", c.xhtml, flags=re.S)))
+            for c in out_chapters
+        )
+        formatting = formatting_metrics(paragraphs_all, shipped, "\n".join(pdf_text_parts))
 
+        cover_xhtml = cover_document(cover_name, profile.language) if cover_name else None
         title = profile.title or (meta.get("title") or "").strip() or Path(pdf_path).stem
         author = profile.author or (meta.get("author") or "").strip() or "Unknown"
         book = Book(
@@ -471,9 +708,13 @@ def convert(
             "chapters": len(out_chapters),
             "cover": bool(cover_name),
             "counts": dict(sorted(counts.items())),
+            "formatting": formatting,
             "figures_extracted": figure_count,
             "figure_regions_skipped": skipped_clusters,
             "figure_regions_over_text": over_text_regions,
+            "chapter_opener_art_skipped": art_skipped,
+            "ornaments_skipped": ornaments_skipped,
+            "sidebars_found": sidebar_count,
             "unattached_caption_samples": unattached[:40],
             "running_head_lines_dropped": dropped_count,
             "running_head_samples": dropped_samples,
@@ -484,6 +725,23 @@ def convert(
             "warnings": figure_warnings[:200],
             "images": len(images),
         }
+
+        if raw_dir:
+            write_raw(
+                raw_dir,
+                backend=backend,
+                pdf_path=pdf_path,
+                raws=raws,
+                roles=roles,
+                kinds=kinds,
+                status=status,
+                figures=figure_records,
+                chapters=chapter_dump,
+                images=images,
+                outline=outline,
+                qa=qa,
+            )
+            qa["raw_dir"] = str(Path(raw_dir))
         return ConvertResult(output=out_path, qa=qa)
     finally:
         backend.close()

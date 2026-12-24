@@ -93,3 +93,30 @@ def test_sample_book_counts(tmp_path):
     # running heads such as "CHAPTER 2 Dealing with threads" are gone from the text
     assert not re.search(r"<p>CHAPTER \d+", text)
     assert "highthroughput" not in text   # kept with its hyphen by the profile
+
+
+def test_raw_export_layout(sample_pdf, tmp_path):
+    """--raw-dir writes every stage's data in one subfolder, and the sizes match the PDF."""
+    import json
+    raw = tmp_path / "raw"
+    convert(str(sample_pdf), load_profile("generic"), str(tmp_path / "s.epub"), raw_dir=str(raw))
+    for name in ("README.txt", "qa.json", "metadata.json", "outline.json", "links.json",
+                 "annotations.json", "fonts/usage.json", "fonts/fonts.json", "images/images.json",
+                 "figures/figures.json", "text/all.txt", "blocks/chapter-001.json"):
+        assert (raw / name).exists(), name
+    pages = sorted((raw / "pages").glob("page-*.json"))
+    assert len(pages) == 2
+    first = json.loads(pages[0].read_text(encoding="utf-8"))
+    statuses = {ln["status"] for ln in first["lines"]}
+    assert "flow" in statuses
+    assert all("spans" in ln and "role" in ln for ln in first["lines"])
+    assert len(list((raw / "text").glob("page-*.txt"))) == 2
+    assert (raw / "fonts" / "files").is_dir()
+
+
+def test_extract_command_writes_only_raw(sample_pdf, tmp_path, capsys):
+    from pdf2epub.cli import main
+    raw = tmp_path / "only-raw"
+    assert main(["extract", str(sample_pdf), "--raw-dir", str(raw)]) == 0
+    assert (raw / "README.txt").exists()
+    assert not list(tmp_path.glob("*.epub"))

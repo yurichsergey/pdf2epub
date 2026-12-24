@@ -6,8 +6,8 @@ from html import escape
 from typing import Callable, List, Optional
 
 from ..structure import (
-    AnchorBlock, AsideBlock, Block, CaptionBlock, CodeBlock, FigureBlock,
-    HeadingBlock, ListBlock, ParaBlock, Run, TableBlock,
+    AnchorBlock, AsideBlock, Block, CaptionBlock, CodeBlock, ContentsBlock, FigureBlock,
+    HeadingBlock, ListBlock, ParaBlock, Run, TableBlock, TocNode,
 )
 
 HrefFor = Callable[[tuple], Optional[str]]
@@ -44,6 +44,8 @@ def render_block(block: Block, href_for: HrefFor) -> str:
         inner = render_runs(block.runs, href_for)
         if block.kind == "note":
             return f'<aside class="pdf-note"><p>{inner}</p></aside>'
+        if block.kind == "annotation":
+            return f'<p class="annotation">{inner}</p>'
         cls = ' class="aside-p"' if block.kind == "aside" else ""
         return f"<p{cls}>{inner}</p>"
 
@@ -90,9 +92,30 @@ def render_block(block: Block, href_for: HrefFor) -> str:
 
     if isinstance(block, AsideBlock):
         inner = "".join(render_block(b, href_for) for b in block.blocks)
-        return f'<aside class="callout">{inner}</aside>'
+        return f'<aside class="{_e(block.kind)}">{inner}</aside>'
+
+    if isinstance(block, ContentsBlock):
+        return render_toc(block.nodes, href_for)
 
     raise TypeError(f"unknown block type: {type(block).__name__}")
+
+
+def _toc_items(nodes: List[TocNode], href_for: HrefFor) -> str:
+    out: List[str] = []
+    for n in nodes:
+        href = href_for(("page", n.page)) if n.page is not None else None
+        title = _e(n.title)
+        link = f'<a href="{_e(href)}">{title}</a>' if href else f"<span>{title}</span>"
+        if n.children:
+            out.append(f"<li>{link}<ul>{_toc_items(n.children, href_for)}</ul></li>")
+        else:
+            out.append(f"<li>{link}</li>")
+    return "".join(out)
+
+
+def render_toc(nodes: List[TocNode], href_for: HrefFor) -> str:
+    """Nested, clickable contents list. Page numbers are not printed: they depend on the reader."""
+    return f'<nav class="contents"><ul>{_toc_items(nodes, href_for)}</ul></nav>'
 
 
 def chapter_document(title: str, blocks: List[Block], href_for: HrefFor, lang: str) -> str:

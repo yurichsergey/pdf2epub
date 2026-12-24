@@ -46,6 +46,10 @@ pdf2epub inspect book.pdf --limit 60 --outline 40
 
 # list shipped profiles
 pdf2epub profiles
+
+# write everything the converter read and decided into one folder (raw export)
+pdf2epub convert book.pdf -o out/book.epub -p manning --raw-dir out/raw
+pdf2epub extract book.pdf --raw-dir out/raw -p manning     # raw export only, no EPUB kept
 ```
 
 `pdf2epub` above means `python -m pdf2epub` when the package is not installed.
@@ -60,6 +64,7 @@ Options for `convert`:
 | `--dpi` | figure resolution, overrides the profile |
 | `--backend` | PDF backend (currently `pymupdf`) |
 | `--epubcheck` | run epubcheck if installed, and add the result to the QA report |
+| `--raw-dir` | also write the raw export (see below) to this folder |
 
 ## Profiles
 
@@ -108,6 +113,24 @@ paragraph:
   indent_pt: 6              # first-line indent that starts a paragraph
   line_break_factor: 1.6    # vertical gap (times font size) that starts a paragraph
 
+# Chapter openers: a line this large (pt) marks the opener page; skip_art drops
+# decorative graphics on that page (the numeral beside the title).
+chapter_opener:
+  min_size: 24
+  skip_art: true
+
+# Boxed sidebars become their own block. The continued_label is removed when a sidebar
+# carries over the page break.
+sidebars:
+  continued_label: "(continued)"
+  min_width: 200
+  min_height: 40
+
+# Chapter files whose title matches these regexes are replaced by a generated, clickable
+# contents list from the bookmarks (no printed page numbers).
+generated_contents:
+  - '^contents$'
+
 hyphenation: true           # rejoin words split at a line end
 hyphen_keep: [high-throughput]   # words that keep their hyphen at a line end
 cover: true                 # a full-page image on page 1 becomes the cover
@@ -124,16 +147,53 @@ Roles understood by the profile: `body`, `h1`, `h2`, `h3`, `code`, `caption`, `f
 
 ## Output
 
+Formatting rules that the converter applies to every book (not per publisher):
+
+- A paragraph ends where the text does: a line that stops well short of the column edge
+  ends a paragraph, but only in justified text. Ragged text (copyright pages) stays together.
+- A line that starts in lower case continues the paragraph before it (this also repairs
+  paragraphs broken by a picture, an indented step list, or a sidebar).
+- Text carried over a page break inside a box continues the same box.
+- Listing lines keep their indentation even where the PDF positions them by x instead of spaces.
+
 `out/book.epub` is an EPUB 3 package. Its contents are a navigation document (`text/nav.xhtml`), one XHTML file per chapter (split at the bookmarks), `styles.css`, and `images/`. No NCX: EPUB 3 readers use the navigation document.
 
 `out/book.epub.qa.json` is the report for the conversion. Check these fields first:
 
-- `counts`: paragraphs, headings, code blocks, figures, tables, links.
+- `formatting`: the paragraph audit. `lowercase_start`, `fragments_under_40_chars`,
+  `one_or_two_chars` and `ending_in_hyphen` should be close to zero. `word_recall` is the share of
+  the PDF's words found in the shipped XHTML (measured on the output, not on the blocks).
+- `counts`: paragraphs, headings, code blocks, figures, sidebars, tables, links.
+- `ornaments_skipped`: tiny unlabelled graphics (rules, arrows, bracket lines next to listings)
+  that were not exported. Their text, when it is text, is kept as an annotation paragraph.
 - `figures_extracted`, `figure_regions_skipped`, `figure_regions_over_text`: figure detection results.
 - `unattached_caption_samples`: captions that did not attach to a figure or listing. These show where detection missed something.
 - `unmatched_fonts`: fonts no profile rule covered. Add a rule if one of them carries real text.
 - `running_head_samples`: text removed as running heads. Check that nothing real was removed.
 - `epubcheck`: present when `--epubcheck` was used.
+
+## Raw export
+
+`--raw-dir` (or `pdf2epub extract`) writes everything the converter read and decided into one
+folder. Nothing in the EPUB depends on it; it exists so you can check the extraction yourself:
+
+```
+out/raw/
+  README.txt                    what each file is
+  qa.json  metadata.json  outline.json  links.json  annotations.json
+  text/       page-0001.txt ...   plain text per page; all.txt
+  pages/      page-0001.json ...  every line: text, role, status, and each span's font, size, box
+  fonts/      usage.json          every font and size: characters and the roles they got
+              fonts.json          embedded fonts and the pages they appear on
+              files/              the embedded font programs as stored in the PDF
+  images/     images.json         every image object, the pages it appears on
+              native/             the images exactly as stored in the PDF
+  figures/    figures.json, *.png the regions rendered into the EPUB
+  blocks/     chapter-001.json    the structured blocks before XHTML
+```
+
+The `status` of a line says what happened to it: `flow` (became text), `dropped:running-head`,
+`cover`, `consumed:figure`, `consumed:table`, `consumed:callout`, `consumed:sidebar`, `annotation`.
 
 ## How it works
 
@@ -176,8 +236,13 @@ The same input, profile, backend version and PyMuPDF version give the same bytes
 
 ## Known limitations
 
-- **Figures are found by geometry.** Figures composed of many pieces are grouped by proximity. A figure that is far from its caption, or a caption set in an unusual place, stays unattached and is listed in the QA report.
-- **Annotations on listings** (small labels with brackets) are saved as small images placed after the listing.
+- **Listing annotations:** a bracket or arrow next to a listing is dropped; the words of the
+  annotation are kept as a paragraph after the listing.
+- **Unattached captions:** a few captions (about 20 on the sample) are not attached to their listing or
+  picture; they stay as caption paragraphs. `unattached_caption_samples` lists them.
+- **Two-column layouts** are not supported.
+
+- **Figures are found by geometry.** A picture is the drawing between the text above it and its caption. A caption set far from its picture stays unattached and is listed in the QA report.
 - **Hyphenation** at a line end is removed, except for words in `hyphen_keep` and for compounds that the book writes with a hyphen elsewhere. Other words that are really hyphenated can lose the hyphen. Add them to `hyphen_keep`.
 - **Single-line shell commands** become one-line code blocks. Some are console output, which is correct, but it means the code block count is higher than the number of captioned listings.
 - **Tables:** the `generic` profile uses PyMuPDF's line-based table finder, which can report diagrams as tables. On the sample book it finds 4 such false positives. The `manning` profile turns table detection off. Check `counts.tables` in the QA report and set `tables.strategy: null` in your profile if it is wrong.

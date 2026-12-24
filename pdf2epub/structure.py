@@ -2,8 +2,14 @@
 
 The builder reads one item at a time in reading order. It keeps one open
 block at a time and decides whether each new line continues that block
-(same paragraph, same code listing) or starts a new one, using the vertical
-gap between lines, the font size and the first-line indent.
+(same paragraph, same code listing) or starts a new one.
+
+Paragraph rules, in order:
+  - a vertical gap larger than ``line_break_factor`` x font size starts a new paragraph;
+  - a line indented relative to the previous line starts a new paragraph;
+  - a previous line that stops well short of the text column ends the paragraph
+    (justified text always fills its lines except the last one);
+  - otherwise the line continues the paragraph (hyphenated line ends are joined).
 """
 
 from __future__ import annotations
@@ -11,12 +17,15 @@ from __future__ import annotations
 import re
 import unicodedata
 from dataclasses import dataclass, field
-from typing import Callable, Dict, Iterable, List, Optional, Sequence, Set, Tuple, Union
+from typing import Callable, Iterable, List, Optional, Sequence, Set, Tuple, Union
 
 from .model import Line, Span, gap_is_space
 
-BULLETS = ("\uf0a1", "\uf0b7", "•", "▪", "■", "◦", "‣")
-CODE_PITCH = 1.25  # baseline distance of listing lines, as a multiple of the font size
+BULLETS = ("", "", "•", "▪", "■", "◦", "‣")
+CODE_PITCH = 1.25        # baseline distance of listing lines, as a multiple of the font size
+SENTENCE_END = (".", "!", "?", ":", "”", "’", "\"", ")")
+SHORT_LINE_EM = 2.5      # a line ending this many font sizes before the column edge is a paragraph end
+LINK_TOLERANCE = 1.5     # pt; link rectangles often sit a little off the glyph boxes
 _WS = re.compile(r"\s+")
 LinkTarget = Tuple[str, Union[int, str]]  # ("page", index) or ("uri", url)
 
@@ -36,7 +45,7 @@ class Run:
 @dataclass
 class ParaBlock:
     runs: List[Run]
-    kind: str = "p"          # p | aside | note
+    kind: str = "p"          # p | aside | note | annotation
 
 
 @dataclass
@@ -83,11 +92,25 @@ class AnchorBlock:
 @dataclass
 class AsideBlock:
     blocks: List[object]
+    kind: str = "callout"    # callout | sidebar
+
+
+@dataclass
+class TocNode:
+    title: str
+    page: Optional[int]
+    children: List["TocNode"] = field(default_factory=list)
+
+
+@dataclass
+class ContentsBlock:
+    """A generated, clickable contents list built from the PDF bookmarks."""
+    nodes: List[TocNode]
 
 
 Block = Union[
     ParaBlock, HeadingBlock, CodeBlock, ListBlock, CaptionBlock,
-    FigureBlock, TableBlock, AnchorBlock, AsideBlock,
+    FigureBlock, TableBlock, AnchorBlock, AsideBlock, ContentsBlock,
 ]
 
 
@@ -100,16 +123,18 @@ class LineItem:
     role: str
     kind: Optional[str]
     page: int
-    margin: float
+    margin: float            # left edge of body text on this page
     links: Sequence = field(default_factory=list)   # LinkRef list for this page
+    right: float = 0.0       # right edge of body text on this page (0 = unknown)
+    code_left: float = 0.0   # left edge of listings on this page (0 = unknown)
 
 
 @dataclass
 class OtherItem:
-    """figure, table, note or callout group, already resolved to a block.
+    """figure, table, note or annotation, already resolved to a block.
 
-    ``floating`` items (unlabelled annotations) do not interrupt an open code
-    listing. They are placed after the listing closes.
+    ``floating`` items do not interrupt an open code listing. They are placed
+    after the listing closes.
     """
     block: Block
     y0: float
@@ -119,9 +144,12 @@ class OtherItem:
 
 @dataclass
 class CalloutItem:
+    """A box (callout or sidebar) whose lines are built into their own block."""
     lines: List[LineItem]
     y0: float
     page: int
+    kind: str = "callout"    # callout | sidebar
+    continued: bool = False  # a sidebar carried over from the previous page
 
 
 # --------------------------------------------------------------------------
@@ -129,10 +157,38 @@ class CalloutItem:
 # --------------------------------------------------------------------------
 def _clean(text: str) -> str:
     text = unicodedata.normalize("NFKC", text)
-    return text.replace("\u00ad", "").replace("\u00a0", " ")
+    return text.replace("­", "").replace(" ", " ")
 
 
-LINK_TOLERANCE = 1.5  # pt; link rectangles often sit a little off the glyph boxes
+def line_size(line: Line) -> float:
+    """Dominant font size of a line, weighted by characters. Not the first span:
+    a line that opens with inline code must not take the code's size."""
+    weight: dict = {}
+    for s in line.spans:
+        n = len(s.text.strip())
+        if n:
+            weight[s.size] = weight.get(s.size, 0) + n
+    if not weight:
+        return line.spans[0].size if line.spans else 10.0
+    return max(weight, key=lambda k: (weight[k], k))
+
+
+COURIER_EM = 0.6         # advance width of Courier and its clones, in font sizes
+
+
+def _restore_indent(text: str, line: Line, size: float, code_left: float) -> str:
+    """Some PDFs position an indented listing line by x instead of writing spaces.
+    Add the missing leading spaces, measured against the listing's left edge."""
+    if not code_left or size <= 0:
+        return text
+    offset = line.rect.x0 - code_left
+    if offset <= 2.0:
+        return text
+    expected = int(round(offset / (COURIER_EM * size)))
+    have = len(text) - len(text.lstrip(" "))
+    if expected > have:
+        return " " * (expected - have) + text.lstrip(" ")
+    return text
 
 
 def _target_of(lk) -> Optional[LinkTarget]:
@@ -296,9 +352,19 @@ class BlockBuilder:
         self.compounds = compounds or set()
         self.blocks: List[Block] = []
         self.cur: Optional[Block] = None
-        self._prev_page: Optional[int] = None
-        self._prev_y: float = 0.0
         self._floats: List[Block] = []
+        # state of the previous line, used by the paragraph rules
+        self._prev_page: Optional[int] = None
+        self._prev_y = 0.0
+        self._prev_x0 = 0.0
+        self._prev_x1 = 0.0
+        self._prev_size = 10.0
+        self._prev_text = ""
+        self._block_size = 10.0   # font size of the open caption
+        self._bullet_x0 = 0.0     # left edge of the open list's bullet glyphs
+        self._after_float = False  # a picture or table came since the last line
+        self._para_lines = 0      # lines in the open paragraph
+        self._para_full = 0      # of those, lines that reach the column edge
 
     # -- public ---------------------------------------------------------
     def add_anchor(self, anchor_id: str) -> None:
@@ -312,12 +378,16 @@ class BlockBuilder:
         elif item.floating and isinstance(self.cur, CodeBlock):
             self._floats.append(item.block)
         else:
-            self._close()
+            # A picture or table inside running text does not end the paragraph: the text
+            # that follows it continues the open paragraph.
+            if not isinstance(self.cur, ParaBlock):
+                self._close()
+            else:
+                self._after_float = True
             if isinstance(item.block, TableBlock):
                 self._take_caption("table", item.block)
             self._flush_floats()
             self.blocks.append(item.block)
-            self.cur = None
 
     def finish(self) -> List[Block]:
         self._close()
@@ -343,27 +413,62 @@ class BlockBuilder:
         if self.blocks and isinstance(self.blocks[-1], CaptionBlock) and self.blocks[-1].kind == kind:
             block.caption = self.blocks.pop().runs
 
+    def _same_page(self, item: LineItem) -> bool:
+        return self._prev_page is not None and item.page == self._prev_page
+
     def _gap_ok(self, item: LineItem, size: float) -> bool:
-        if self._prev_page is None or item.page != self._prev_page:
+        if self._after_float:
+            # text resumes after a picture or table: it continues the paragraph unless
+            # the paragraph had already ended with a sentence
+            return not self._prev_text.rstrip().endswith(SENTENCE_END)
+        if not self._same_page(item):
             return True
         return (item.line.rect.y0 - self._prev_y) <= self.factor * size
 
     def _delta(self, item: LineItem) -> Optional[float]:
         """Vertical distance from the previous line on the same page, else None."""
-        if self._prev_page is None or item.page != self._prev_page:
+        if not self._same_page(item):
             return None
         return item.line.rect.y0 - self._prev_y
 
     def _indented(self, item: LineItem) -> bool:
+        """Indented relative to the page's text margin (used for lists and page starts)."""
         return item.line.rect.x0 - item.margin > self.indent_pt
 
-    def _remember(self, item: LineItem) -> None:
+    def _starts_paragraph(self, item: LineItem) -> bool:
+        """First-line indent relative to the previous line of the same block."""
+        if not self._same_page(item):
+            return self._indented(item)
+        return item.line.rect.x0 > self._prev_x0 + self.indent_pt
+
+    def _full(self, line: Line, size: float, right: float) -> bool:
+        return right <= 0 or line.rect.x1 >= right - SHORT_LINE_EM * size
+
+    def _prev_is_short(self, item: LineItem) -> bool:
+        """The previous line stops well before the column edge, so it was the last line
+        of its paragraph. Only applies to justified text: the lines already in the
+        paragraph must mostly reach the edge. Ragged text (for example a copyright
+        page) keeps its lines together."""
+        if item.right <= 0 or not self._prev_text:
+            return False
+        if self._prev_text.endswith("-"):
+            return False  # a hyphenated break always continues the word
+        if self._para_lines < 2 or self._para_full < 0.6 * self._para_lines:
+            return False
+        return self._prev_x1 < item.right - SHORT_LINE_EM * self._prev_size
+
+    def _remember(self, item: LineItem, size: float) -> None:
+        self._after_float = False
         self._prev_page = item.page
         self._prev_y = item.line.rect.y0
+        self._prev_x0 = item.line.rect.x0
+        self._prev_x1 = item.line.rect.x1
+        self._prev_size = size
+        self._prev_text = item.line.text.rstrip()
 
     def _feed_line(self, item: LineItem) -> None:
         line = item.line
-        size = next((s.size for s in line.spans if s.text.strip()), line.spans[0].size)
+        size = line_size(line)
         role = item.role
 
         if role in ("h1", "h2", "h3"):
@@ -373,11 +478,11 @@ class BlockBuilder:
                 append_runs(self.cur.runs, runs, hyphenation=False)
             else:
                 self._open(HeadingBlock(level, runs))
-            self._remember(item)
+            self._remember(item, size)
             return
 
         if role == "code":
-            text = _clean(line.raw_text).rstrip()
+            text = _restore_indent(_clean(line.raw_text).rstrip(), line, size, item.code_left)
             if isinstance(self.cur, CodeBlock):
                 # Inside a listing, every vertical gap is a blank line (or more).
                 # Keep them so the indentation and layout of the code survive.
@@ -391,7 +496,7 @@ class BlockBuilder:
                 if self.blocks and isinstance(self.blocks[-1], CaptionBlock) and self.blocks[-1].kind == "listing":
                     caption = self.blocks.pop().runs
                 self._open(CodeBlock([text], caption))
-            self._remember(item)
+            self._remember(item, size)
             return
 
         if role == "caption":
@@ -401,36 +506,54 @@ class BlockBuilder:
                 append_runs(self.cur.runs, runs, hyphenation=False)
             else:
                 self._open(CaptionBlock(kind, runs))
-            self._remember(item)
+                self._block_size = size
+            self._remember(item, size)
             return
 
         # body text (role "body") from here on
         runs = runs_from_line(line, item.links)
         if not runs:
-            self._remember(item)
+            self._remember(item, size)
             return
 
         if self.is_callout_label(line.text) and not isinstance(self.cur, ListBlock):
             self._open(ParaBlock(runs, kind="aside"))
-            self._remember(item)
+            self._remember(item, size)
             return
 
         if _strip_bullet(runs):
             if not isinstance(self.cur, ListBlock):
                 self._open(ListBlock([]))
+            self._bullet_x0 = item.line.rect.x0
             self.cur.items.append(runs)
-            self._remember(item)
+            self._remember(item, size)
             return
 
-        indented = self._indented(item)
-        if isinstance(self.cur, ListBlock) and self.cur.items and not indented and self._gap_ok(item, size):
+        # a caption set in smaller type continues over the next line
+        if isinstance(self.cur, CaptionBlock) and self._gap_ok(item, size) \
+                and not self._indented(item) and size <= self._block_size + 0.5:
+            append_runs(self.cur.runs, runs, hyphenation=False)
+            self._remember(item, size)
+            return
+
+        if isinstance(self.cur, ListBlock) and self.cur.items and self._gap_ok(item, size) \
+                and item.line.rect.x0 > self._bullet_x0 + 4.0:
+            # hanging text of the current item (it starts right of the bullet glyph)
             append_runs(self.cur.items[-1], runs, self.hyphenation, self.compounds)
         elif isinstance(self.cur, ParaBlock) and self.cur.kind in ("p", "aside") \
-                and not indented and self._gap_ok(item, size):
+                and self._gap_ok(item, size) \
+                and (line.text.lstrip()[:1].islower()
+                     or (not self._starts_paragraph(item) and not self._prev_is_short(item))):
+            # a line that starts in lower case cannot begin a paragraph: it continues one
+            # (this also covers indented step lists that run inside the text)
             append_runs(self.cur.runs, runs, self.hyphenation, self.compounds)
         else:
             self._open(ParaBlock(runs, kind="p"))
-        self._remember(item)
+            self._para_lines = 0
+            self._para_full = 0
+        self._para_lines += 1
+        self._para_full += 1 if self._full(line, size, item.right) else 0
+        self._remember(item, size)
 
     def _feed_callout(self, item: CalloutItem) -> None:
         sub = BlockBuilder(self.indent_pt, self.factor, self.hyphenation, self.is_callout_label, self.compounds)
@@ -438,18 +561,31 @@ class BlockBuilder:
             sub.feed(li)
         inner = sub.finish()
         self._close()
-        self.blocks.append(AsideBlock(inner))
+        if item.continued and item.kind == "sidebar":
+            # a sidebar that runs over the page break continues the open sidebar
+            prev = next((b for b in reversed(self.blocks) if not isinstance(b, AnchorBlock)), None)
+            if isinstance(prev, AsideBlock) and prev.kind == "sidebar":
+                prev.blocks.extend(inner)
+                self._prev_page = item.page
+                self._prev_y = item.y0
+                return
+        self.blocks.append(AsideBlock(inner, kind=item.kind))
         self.cur = None
         self._prev_page = item.page
         self._prev_y = item.y0
+        self._prev_text = ""
 
 
 def note_paragraph(text: str) -> ParaBlock:
     return ParaBlock([Run(_clean(text))], kind="note")
 
 
+def annotation_paragraph(text: str) -> ParaBlock:
+    return ParaBlock([Run(_clean(text))], kind="annotation")
+
+
 def heading_text(blocks: List[Block]) -> str:
-    """Plain text of a heading run list, used for TOC fallbacks."""
+    """Plain text of the first heading, used for fallbacks."""
     for b in blocks:
         if isinstance(b, HeadingBlock):
             return "".join(r.text for r in b.runs).strip()

@@ -16,14 +16,18 @@ from typing import List, Optional, Sequence, Set
 
 from .model import Line, RawPage, Rect
 from .profile import Profile
+from .structure import line_size
 
 TEXT_ROLES = {"body", "h1", "h2", "h3", "code", "caption"}
 BODY_ROLES = {"body", "h1", "h2", "h3", "code"}
 CLUSTER_PAD = 10.0      # pt; graphics this close together belong to one figure
 MIN_UNLABELLED = 40.0   # pt; smaller unlabelled groups without lettering are decoration
+MIN_ORNAMENT_W = 60.0  # pt; an unlabelled group narrower than this, with no lettering, is an ornament
+MIN_ORNAMENT_H = 40.0  # pt
 MAX_CAPTION_GAP = 60.0  # pt between a figure and its caption
 MAX_SIDE_CAPTION = 200.0  # pt horizontally between a figure and a side caption
 MAX_LEADER = 60.0         # pt; hairlines longer than this are rules, not part of a figure
+SHORT_LETTERING = 25      # characters; shorter text inside a picture is its lettering
 SHORT_LABEL = 40          # characters; a short line inside a picture is a label of it
 MIN_GRAPHICS_FOR_LABELS = 5
 
@@ -36,6 +40,7 @@ class FigureRegion:
     caption_index: Optional[int] = None
     labelled: bool = False
     lettering: List[int] = field(default_factory=list)   # line indices absorbed
+    caption_extra: List[int] = field(default_factory=list)  # caption lines that wrap below the first
 
 
 @dataclass
@@ -44,6 +49,7 @@ class FigureResult:
     consumed: Set[int] = field(default_factory=set)   # indices of lines absorbed
     skipped_clusters: int = 0
     skipped_over_text: int = 0
+    skipped_ornaments: int = 0
 
 
 def _cluster(rects: Sequence[Rect], pad: float) -> List[List[int]]:
@@ -66,6 +72,34 @@ def _cluster(rects: Sequence[Rect], pad: float) -> List[List[int]]:
     return [sorted(g) for g in sorted(groups.values(), key=lambda g: g[0])]
 
 
+def _caption_followers(
+    lines: Sequence[Line],
+    roles: Sequence[str],
+    kinds: Sequence[Optional[str]],
+    cap_idx: int,
+    taken: Set[int],
+) -> List[int]:
+    """Caption lines that wrap onto the next line: same left edge, set in the caption's
+    size or smaller, directly below. A body paragraph (larger type) is not pulled in."""
+    cap = lines[cap_idx]
+    size = line_size(cap)
+    below = sorted(
+        (ln.rect.y0, j)
+        for j, (ln, role) in enumerate(zip(lines, roles))
+        if j != cap_idx and j not in taken and role == "body" and kinds[j] is None
+        and abs(ln.rect.x0 - cap.rect.x0) <= 6 and ln.rect.y0 > cap.rect.y0
+    )
+    out: List[int] = []
+    prev = cap
+    for _, j in below:
+        ln = lines[j]
+        if ln.rect.y0 - prev.rect.y1 > 0.8 * size or line_size(ln) > size + 0.5:
+            break
+        out.append(j)
+        prev = ln
+    return out
+
+
 def detect_figures(
     raw: RawPage,
     lines: Sequence[Line],
@@ -82,8 +116,6 @@ def detect_figures(
     for r in raw.drawings:
         if r.area > 0.6 * page_area:
             continue  # page backgrounds
-        if (r.width < 2 or r.height < 2) and max(r.width, r.height) > MAX_LEADER:
-            continue  # long rules (section dividers) would join unrelated text
         graphics.append(r)
     if not skip_images:
         for im in raw.images:
@@ -177,13 +209,53 @@ def detect_figures(
             best.caption = cap
             best.caption_index = cap_idx
             best.labelled = True
+            best.caption_extra = _caption_followers(lines, roles, kinds, cap_idx, result.consumed)
             result.consumed.add(cap_idx)
+            result.consumed.update(best.caption_extra)
+
+    # 4b. a picture is often built from many pieces, and only one of them sits next to
+    #     the caption. A labelled picture occupies the space between the body text above
+    #     it and its caption: unlabelled pieces inside that space belong to it, unless the
+    #     joined box would swallow body text.
+    body_lines = [ln for ln, ro in zip(lines, roles) if ro in BODY_ROLES]
+    for host in [f for f in result.figures if f.labelled]:
+        cap = host.caption
+        if cap is None:
+            continue
+        above = [ln.rect.y1 for ln in body_lines
+                 if ln.rect.y1 <= min(host.rect.y0, cap.rect.y0) + 2 and ln.rect.x1 >= host.rect.x0 - 20
+                 and ln.rect.x0 <= host.rect.x1 + 20]
+        zone_top = max(above, default=0.0)
+        zone_bottom = cap.rect.y0
+        # a picture spans the text column, not only the width of its caption
+        if body_lines:
+            zone_x0 = min(ln.rect.x0 for ln in body_lines)
+            zone_x1 = max(ln.rect.x1 for ln in body_lines)
+        else:
+            zone_x0 = min(host.rect.x0, cap.rect.x0)
+            zone_x1 = max(host.rect.x1, cap.rect.x1)
+        for fig in list(result.figures):
+            if fig.labelled or fig not in result.figures:
+                continue
+            cx, cy = fig.rect.center
+            if not (zone_top - 2 <= cy <= zone_bottom + 2 and zone_x0 - 20 <= cx <= zone_x1 + 20):
+                continue
+            joined = host.rect.union(fig.rect)
+            if any(joined.contains_point(x, y) for x, y in body_centres):
+                continue
+            host.rect = joined
+            host.lettering.extend(fig.lettering)
+            result.figures.remove(fig)
 
     # 5. keep a region if it is labelled, large, or carries lettering
     kept: List[FigureRegion] = []
     for fig in result.figures:
         big = fig.rect.width >= MIN_UNLABELLED and fig.rect.height >= MIN_UNLABELLED
-        if fig.labelled or big or fig.lettering:
+        ornament = (not fig.labelled and not fig.lettering
+                    and (fig.rect.width < MIN_ORNAMENT_W or fig.rect.height < MIN_ORNAMENT_H))
+        if ornament:
+            result.skipped_ornaments += 1   # small, unlabelled, no lettering: a rule or ornament
+        elif fig.labelled or big or fig.lettering:
             kept.append(fig)
         else:
             result.skipped_clusters += 1
@@ -192,4 +264,12 @@ def detect_figures(
     # 6. lettering inside a kept region belongs to the picture; the rest stays text
     for fig in result.figures:
         result.consumed.update(fig.lettering)
+        # short text that sits inside a picture (axis letters, labels set in a text font)
+        # is the picture's lettering, not running text
+        for idx, (line, role) in enumerate(zip(lines, roles)):
+            if idx in result.consumed or role not in ("body", "figure_text"):
+                continue
+            if len(line.text.strip()) <= SHORT_LETTERING and fig.rect.contains_point(*line.rect.center):
+                result.consumed.add(idx)
+                fig.lettering.append(idx)
     return result

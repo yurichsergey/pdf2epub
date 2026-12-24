@@ -13,6 +13,15 @@ from typing import List
 from .model import Line, Rect
 
 _BASELINE_TOL = 0.3  # fraction of the font size
+MAX_FRAGMENT_GAP = 3.0  # font sizes; a wider gap is two columns (code and its annotation), not one line
+
+
+def _column_gap(a: Line, b: Line) -> float:
+    if a.rect.x1 <= b.rect.x0:
+        return b.rect.x0 - a.rect.x1
+    if b.rect.x1 <= a.rect.x0:
+        return a.rect.x0 - b.rect.x1
+    return 0.0
 
 
 def _size(line: Line) -> float:
@@ -33,7 +42,9 @@ def merge_same_baseline(lines: List[Line]) -> List[Line]:
             if cy - gy > 2 * size:
                 break
             if abs(cy - gy) <= _BASELINE_TOL * size and all(
-                ln.rect.x1 <= o.rect.x0 + 1 or ln.rect.x0 >= o.rect.x1 - 1 for o in g
+                (ln.rect.x1 <= o.rect.x0 + 1 or ln.rect.x0 >= o.rect.x1 - 1)
+                and _column_gap(ln, o) <= MAX_FRAGMENT_GAP * size
+                for o in g
             ):
                 target = g
                 break

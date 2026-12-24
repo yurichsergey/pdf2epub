@@ -97,6 +97,59 @@ class PyMuPDFBackend:
         pix = page.get_pixmap(clip=clip, dpi=dpi, alpha=False)
         return pix.tobytes("png")
 
+    # -- raw export (optional methods, see rawexport.py) ----------------
+    def embedded_fonts(self) -> List[Dict]:
+        """Every font used on any page, once per xref, with its program bytes when embedded."""
+        seen: Dict[int, Dict] = {}
+        for pno in range(len(self.doc)):
+            for entry in self.doc.get_page_fonts(pno):
+                xref = int(entry[0])
+                if xref in seen:
+                    seen[xref]["pages"].append(pno + 1)
+                    continue
+                embedded = str(entry[1]) not in ("", "n/a", "None")
+                data = b""
+                ext = str(entry[1]) if embedded else ""
+                if embedded:
+                    try:
+                        _basename, ext2, _subtype, buffer = self.doc.extract_font(xref)
+                        data = buffer or b""
+                        ext = ext2 or ext
+                    except Exception:  # some fonts cannot be extracted; keep the metadata
+                        data = b""
+                seen[xref] = {
+                    "xref": xref,
+                    "name": str(entry[3]),
+                    "type": str(entry[2]),
+                    "ext": ext,
+                    "encoding": str(entry[5]),
+                    "embedded": embedded,
+                    "pages": [pno + 1],
+                    "bytes": data,
+                }
+        return [seen[k] for k in sorted(seen)]
+
+    def native_images(self, index: int) -> List[Dict]:
+        """Images placed on a page, as stored in the PDF (no re-encoding)."""
+        page = self.doc[index]
+        out: List[Dict] = []
+        for info in page.get_image_info(xrefs=True):
+            xref = int(info.get("xref", 0))
+            if not xref:
+                continue
+            record: Dict = {"xref": xref, "width": info.get("width"), "height": info.get("height"),
+                            "colorspace": info.get("colorspace"), "bytes": b"", "ext": "", "error": None}
+            try:
+                img = self.doc.extract_image(xref)
+                record["bytes"] = img.get("image", b"") or b""
+                record["ext"] = img.get("ext", "") or ""
+                record["width"] = img.get("width", record["width"])
+                record["height"] = img.get("height", record["height"])
+            except Exception as exc:  # stencil masks and some colour spaces cannot be extracted
+                record["error"] = str(exc)[:200]
+            out.append(record)
+        return out
+
     # -- helpers ---------------------------------------------------------
     @staticmethod
     def _lines(page, index: int) -> List[Line]:

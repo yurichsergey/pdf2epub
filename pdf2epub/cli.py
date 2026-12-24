@@ -32,6 +32,7 @@ def _cmd_convert(args: argparse.Namespace) -> int:
             str(out),
             backend_name=args.backend,
             dpi=args.dpi,
+            raw_dir=args.raw_dir,
         )
     except (ValueError, RuntimeError) as exc:
         print(f"conversion failed: {exc}", file=sys.stderr)
@@ -53,6 +54,26 @@ def _cmd_convert(args: argparse.Namespace) -> int:
         print("  fonts with no profile rule (add them to the profile if they matter):")
         for f in qa["unmatched_fonts"][:8]:
             print(f"    {f['font']} {f['size']}pt  ({f['chars']} chars)")
+    return 0
+
+
+def _cmd_extract(args: argparse.Namespace) -> int:
+    import tempfile
+    try:
+        profile = load_profile(args.profile)
+    except ProfileError as exc:
+        print(f"profile error: {exc}", file=sys.stderr)
+        return 2
+    with tempfile.TemporaryDirectory() as tmp:
+        try:
+            result = convert(args.input, profile, str(Path(tmp) / "scratch.epub"),
+                             backend_name=args.backend, raw_dir=args.raw_dir)
+        except (ValueError, RuntimeError) as exc:
+            print(f"extract failed: {exc}", file=sys.stderr)
+            return 1
+    print(f"raw export written to {args.raw_dir}")
+    print(f"  pages={result.qa['pages']} chapters={result.qa['chapters']} "
+          f"figures={result.qa['figures_extracted']}")
     return 0
 
 
@@ -110,7 +131,16 @@ def build_parser() -> argparse.ArgumentParser:
     c.add_argument("--qa", default=None, help="QA report path (default: <output>.qa.json)")
     c.add_argument("--epubcheck", action="store_true",
                    help="run epubcheck if installed and add the result to the QA report")
+    c.add_argument("--raw-dir", default=None,
+                   help="also write the raw export (text, fonts, images, lines, blocks) to this folder")
     c.set_defaults(func=_cmd_convert)
+
+    x = sub.add_parser("extract", help="write only the raw export of a PDF (no EPUB is kept)")
+    x.add_argument("input", help="input PDF")
+    x.add_argument("--raw-dir", required=True, help="folder for the raw export")
+    x.add_argument("-p", "--profile", default="generic", help="profile name or YAML path")
+    x.add_argument("--backend", default="pymupdf", choices=backends_available())
+    x.set_defaults(func=_cmd_extract)
 
     i = sub.add_parser("inspect", help="list fonts and sizes to help write a profile")
     i.add_argument("input", help="input PDF")

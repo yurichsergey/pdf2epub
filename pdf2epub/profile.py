@@ -63,6 +63,12 @@ class Profile:
     line_break_factor: float = 1.6
     hyphenation: bool = True
     hyphen_keep: List[str] = field(default_factory=list)   # words that keep a line-end hyphen
+    opener_min_size: float = 0.0       # a line this large marks a chapter opener page (0 = off)
+    opener_skip_art: bool = False      # drop unlabelled graphics on chapter opener pages
+    sidebar_continued_label: str = "(continued)"
+    sidebar_min_width: float = 200.0   # pt; a box narrower than this is not a sidebar
+    sidebar_min_height: float = 40.0   # pt
+    generated_contents: List[Pattern] = field(default_factory=list)   # chapter titles replaced by a list
     cover: bool = True
     links: bool = True
     notes: bool = True
@@ -175,6 +181,19 @@ def load_profile(ref: str) -> Profile:
 
     p.hyphenation = bool(raw.get("hyphenation", True))
     p.hyphen_keep = [str(w).lower() for w in (raw.get("hyphen_keep") or [])]
+
+    opener = raw.get("chapter_opener", {}) or {}
+    p.opener_min_size = float(opener.get("min_size", 0.0))
+    p.opener_skip_art = bool(opener.get("skip_art", False))
+
+    sb = raw.get("sidebars", {}) or {}
+    p.sidebar_continued_label = str(sb.get("continued_label", "(continued)"))
+    p.sidebar_min_width = float(sb.get("min_width", 200.0))
+    p.sidebar_min_height = float(sb.get("min_height", 40.0))
+
+    p.generated_contents = [
+        _compile(x, "generated_contents") for x in (raw.get("generated_contents") or [])
+    ]
     p.cover = bool(raw.get("cover", True))
     p.links = bool(raw.get("links", True))
     p.notes = bool(raw.get("notes", True))

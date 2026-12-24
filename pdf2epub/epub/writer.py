@@ -42,6 +42,13 @@ aside.pdf-note { border: 1px dashed #999; padding: 0.2em 0.7em; margin: 0.8em 0;
 ul { margin: 0.4em 0 0.8em 1.2em; padding: 0; }
 li { margin-bottom: 0.3em; }
 table.pdf-table { border-collapse: collapse; margin: 0.8em auto; max-width: 100%; font-size: 0.9em; }
+nav.contents ul { list-style: none; margin: 0.2em 0 0.2em 1em; padding: 0; }
+nav.contents > ul { margin-left: 0; }
+nav.contents li { margin: 0.25em 0; text-indent: 0; }
+nav.contents a { text-decoration: none; }
+p.annotation { font-family: sans-serif; font-size: 0.85em; text-indent: 0; color: #333; margin: 0.2em 0 0.5em 1.2em; }
+aside.sidebar { background: #f3f5f7; border: 1px solid #c9d1d9; border-radius: 4px; padding: 0.3em 0.9em; margin: 1em 0; }
+aside.sidebar h3 { margin-top: 0.4em; }
 table.pdf-table caption { font-family: sans-serif; font-size: 0.85em; margin-bottom: 0.3em; }
 table.pdf-table th, table.pdf-table td { border: 1px solid #999; padding: 0.2em 0.4em; vertical-align: top; }
 """
